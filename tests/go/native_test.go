@@ -48,6 +48,7 @@ func TestNativeCommandsOutsideCheckout(t *testing.T) {
 		{"contacts", "--help"}, {"fill-pdfs", "--help"}, {"images", "--help"},
 		{"website-images", "--help"}, {"logos", "--help"}, {"email", "--help"},
 		{"colors", "--help"}, {"rename", "--help"}, {"validate", "--help"}, {"md2pdf", "--help"}, {"video", "--help"},
+		{"sinhala-font", "--help"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			output, err := run(args...)

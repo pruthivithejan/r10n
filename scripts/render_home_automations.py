@@ -24,6 +24,7 @@ DOC_SLUGS = {
     "validate": "validate-csv",
     "md2pdf": "markdown-to-pdf",
     "video": "video",
+    "sinhala-font": "sinhala-font",
 }
 
 

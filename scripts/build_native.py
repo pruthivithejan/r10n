@@ -343,6 +343,8 @@ def build(root: Path = ROOT, *, smoke: bool = True) -> Path:
                 "PIL",
                 "--collect-submodules",
                 "pygments.lexers",
+                "--collect-submodules",
+                "fontTools.ttLib.tables",
                 "--collect-data",
                 "certifi",
                 str(root / "src" / "r10n_backend" / "__main__.py"),

@@ -94,4 +94,10 @@ var flagFieldTypes = map[string]map[string]bool{
 		"recursive":       true,
 		"size":            false,
 	},
+	"sinhala-font": {
+		"features_file":    false,
+		"input_file":       false,
+		"mapping_file":     false,
+		"output_directory": false,
+	},
 }

@@ -76,6 +76,11 @@ All r10n automations are listed below. Click any card to view the full guide wit
   <span style="font-size:.9em; margin-top:4px; color:var(--md-default-fg-color--light); text-align:center;">Turn images and PDF pages into a short MP4</span>
 </a>
 
+<a href="sinhala-font/" style="text-decoration:none; border:1px solid var(--md-default-fg-color--lightest); border-radius:1rem; padding:1.15rem 1rem; display:flex; flex-direction:column; align-items:center; background:var(--md-primary-fg-color--lightest)">
+  <span style="font-weight:600; margin-top:.5em;">Legacy Sinhala fonts</span>
+  <span style="font-size:.9em; margin-top:4px; color:var(--md-default-fg-color--light); text-align:center;">Inspect glyphs and build Unicode TrueType and WOFF2 fonts</span>
+</a>
+
 <a href="router-sms/" style="text-decoration:none; border:1px solid var(--md-default-fg-color--lightest); border-radius:1rem; padding:1.15rem 1rem; display:flex; flex-direction:column; align-items:center; background:var(--md-accent-fg-color--lightest)">
   <span style="font-weight:600; margin-top:.5em;">Router SMS</span>
   <span style="font-size:.9em; margin-top:4px; color:var(--md-default-fg-color--light); text-align:center;">Read and send SMS using a ZLT S10 router</span>
@@ -101,6 +106,7 @@ All r10n automations are listed below. Click any card to view the full guide wit
 | [Validate CSV](validate-csv/) | `r10n validate` | Validate CSV files |
 | [Markdown to PDF](markdown-to-pdf/) | `r10n md2pdf` | Convert Markdown to PDF |
 | [Asset Video](video/) | `r10n video` | Turn images and PDF pages into an MP4 |
+| [Legacy Sinhala fonts](sinhala-font/) | `r10n sinhala-font` | Build Unicode TrueType and WOFF2 fonts |
 
 ---
 

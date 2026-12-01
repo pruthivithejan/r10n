@@ -255,6 +255,35 @@ class MarkdownToPdfInput(AutomationInput):
     recursive: bool = Field(False, description="Process nested directories")
 
 
+class SinhalaFontInput(AutomationInput):
+    """Inputs for inspecting or converting a legacy Sinhala TrueType font."""
+
+    input_file: str = Field(
+        ...,
+        min_length=1,
+        description="Legacy static TrueType font (.ttf)",
+        json_schema_extra={"ui:widget": "file"},
+    )
+    mapping_file: str | None = Field(
+        None,
+        min_length=1,
+        description="Reviewed JSON mapping and shaping checks. Leave both files blank to inspect",
+        json_schema_extra={"ui:widget": "file"},
+    )
+    features_file: str | None = Field(
+        None,
+        min_length=1,
+        description="OpenType feature source (.fea), supplied with the mapping",
+        json_schema_extra={"ui:widget": "file"},
+    )
+    output_directory: str = Field(
+        "r10n-output/sinhala-font",
+        min_length=1,
+        description="Parent directory for the specimen or Unicode font artifacts",
+        json_schema_extra={"ui:widget": "directory"},
+    )
+
+
 @dataclass(frozen=True)
 class AutomationSpec:
     """Metadata and execution contract for one automation."""
@@ -675,6 +704,23 @@ def _run_video(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
     return result
 
 
+def _run_sinhala_font(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
+    from r10n_backend.automations.sinhala_font import process_sinhala_font
+
+    values = SinhalaFontInput.model_validate(inputs)
+
+    def progress(current: int, total: int, message: str) -> None:
+        emit("progress", {"current": current, "total": total, "message": message})
+
+    return process_sinhala_font(
+        values.input_file,
+        values.output_directory,
+        values.mapping_file,
+        values.features_file,
+        progress,
+    )
+
+
 AUTOMATIONS = (
     AutomationSpec(
         id="contacts",
@@ -789,6 +835,16 @@ AUTOMATIONS = (
         input_model=VideoInput,
         executor=_run_video,
         artifact_fields=(("output_file",),),
+    ),
+    AutomationSpec(
+        id="sinhala-font",
+        title="Convert legacy Sinhala fonts",
+        description="Inspect legacy glyphs and build a Unicode TrueType font and WOFF2 webfont.",
+        category="Web",
+        roles=("design", "web"),
+        input_model=SinhalaFontInput,
+        executor=_run_sinhala_font,
+        artifact_fields=(("files", "*"),),
     ),
 )
 

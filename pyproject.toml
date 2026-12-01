@@ -40,6 +40,9 @@ dependencies = [
     "certifi>=2026.7.22",
     "platformdirs>=4.0.0",
     "keyring>=25.0.0",
+    "fonttools>=4.68.0",
+    "brotli>=1.2.1",
+    "uharfbuzz>=0.57.0",
 ]
 
 [project.urls]
