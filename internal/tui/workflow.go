@@ -1,11 +1,15 @@
 package tui
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
+	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/huh"
@@ -150,28 +154,38 @@ func RunTask(ctx context.Context, engine backend.Backend, task backend.Automatio
 	if ctx, err = ResolveSettings(ctx); err != nil {
 		return err
 	}
-	if task.SetupHint != "" {
-		return &backend.RunError{Code: 2, Message: task.SetupHint}
-	}
 	prefs := DisplayPreferences(ctx)
-	var collect func() (map[string]any, error)
+	var inputs *formInputs
+	var profile profileStatus
 	if prefs.Accessible {
 		fmt.Fprintln(stderr, prefs.Palette.Banner(true))
 		fmt.Fprintln(stderr, heading(prefs.Palette).Render(SafeText(task.Title)), SafeText(task.Description))
-		form, gather, err := inputForm(task)
-		if err != nil {
-			return err
+		if task.SetupHint == "" {
+			_, inputs, err = inputForm(task)
+			if err != nil {
+				return err
+			}
+			if err = runAccessibleInputs(ctx, engine, inputs); err != nil {
+				return err
+			}
+			profile.name = inputs.profileName()
 		}
-		if err = runForm(ctx, form); err != nil {
-			return err
-		}
-		collect = gather
 	} else {
-		page, _, gather, err := newTaskPage(task, prefs)
+		page, err := newTaskPage(task, prefs)
 		if err != nil {
 			return err
 		}
-		collect = gather
+		inputs = page.inputs
+		checkCtx, cancelChecks := context.WithCancel(ctx)
+		page.checkProfile = func(name string) tea.Cmd {
+			return func() tea.Msg {
+				issue, err := engine.ProfileIssue(checkCtx, task.ID, name)
+				if err != nil {
+					issue = "Cannot check the selected profile. Review your system settings."
+				}
+				return profileStatus{name: name, issue: issue}
+			}
+		}
 		final, err := tea.NewProgram(
 			page,
 			tea.WithAltScreen(),
@@ -179,6 +193,7 @@ func RunTask(ctx context.Context, engine backend.Backend, task backend.Automatio
 			tea.WithInput(stdin),
 			tea.WithOutput(stderr),
 		).Run()
+		cancelChecks()
 		if err != nil {
 			if ctx.Err() != nil {
 				return context.Canceled
@@ -188,12 +203,138 @@ func RunTask(ctx context.Context, engine backend.Backend, task backend.Automatio
 		if final.(*taskPage).form.State == huh.StateAborted {
 			return context.Canceled
 		}
+		profile = final.(*taskPage).profile
 	}
-	payload, err := collect()
+	if task.SetupHint != "" {
+		return &backend.RunError{Code: 2, Message: task.SetupHint}
+	}
+	payload, err := inputs.collect()
 	if err != nil {
 		return err
 	}
+	if name := inputs.profileName(); name != "" {
+		if name != profile.name || profile.pending {
+			profile.issue, err = engine.ProfileIssue(ctx, task.ID, name)
+			if err != nil {
+				return err
+			}
+		}
+		if profile.issue != "" {
+			return &backend.RunError{Code: 2, Message: profile.issue}
+		}
+	}
 	return Execute(ctx, engine, task, payload, false, false)
+}
+
+func runAccessibleInputs(ctx context.Context, engine backend.Backend, inputs *formInputs) error {
+	finished := make(chan error, 1)
+	go func() {
+		reader := bufio.NewReader(stdin)
+		for index := 0; index < len(inputs.task.FieldOrder); {
+			if err := ctx.Err(); err != nil {
+				finished <- err
+				return
+			}
+			name := inputs.task.FieldOrder[index]
+			schema := inputs.task.InputSchema.Properties[name]
+			fmt.Fprintf(stderr, "\nStep %d/%d\n", index+1, len(inputs.task.FieldOrder))
+			if schema.Setup != "" {
+				fmt.Fprintln(stderr, SafeText(schema.Setup))
+			}
+			err := inputs.promptAccessibleInput(stderr, reader, name)
+			switch {
+			case errors.Is(err, errPreviousStep):
+				index = max(0, index-1)
+				continue
+			case errors.Is(err, huh.ErrUserAborted), errors.Is(err, io.EOF):
+				finished <- context.Canceled
+				return
+			case err != nil:
+				finished <- err
+				return
+			}
+			if schema.Widget == backend.ProfileWidget {
+				issue, err := engine.ProfileIssue(ctx, inputs.task.ID, inputs.profileName())
+				if err == nil && issue != "" {
+					err = &backend.RunError{Code: 2, Message: issue}
+				}
+				if err != nil {
+					finished <- err
+					return
+				}
+			}
+			index++
+		}
+		finished <- nil
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-finished:
+		return err
+	}
+}
+
+func (f *formInputs) promptAccessibleInput(w io.Writer, r *bufio.Reader, name string) error {
+	if picker := f.pickers[name]; picker != nil {
+		return picker.RunAccessible(w, r)
+	}
+	schema := f.task.InputSchema.Properties[name]
+	field, _ := schema.Scalar()
+	value := f.values[name]
+	fmt.Fprintln(w, fieldTitle(name, schema))
+	if schema.Description != "" {
+		fmt.Fprintln(w, SafeText(schema.Description))
+	}
+	prompt := "> "
+	switch {
+	case field.Type == "boolean":
+		prompt = fmt.Sprintf("Yes or no [%s]: ", map[bool]string{true: "yes", false: "no"}[value.flag])
+	case len(field.Enum) > 0:
+		for i, option := range field.Enum {
+			fmt.Fprintf(w, "%d. %s\n", i+1, pathLabel(option))
+		}
+		prompt = "Choose a number: "
+	}
+	if value.text != "" {
+		fmt.Fprintln(w, "Press Enter to keep "+pathLabel(value.text)+".")
+	}
+	for {
+		fmt.Fprint(w, prompt)
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		text := strings.TrimSpace(line)
+		if field.Type == "boolean" {
+			switch strings.ToLower(text) {
+			case "":
+				return nil
+			case "y", "yes", "n", "no":
+				value.flag = strings.HasPrefix(strings.ToLower(text), "y")
+				return nil
+			default:
+				fmt.Fprintln(w, "Enter yes or no.")
+				continue
+			}
+		}
+		if text == "" {
+			text = value.text
+		} else if len(field.Enum) > 0 {
+			index, err := strconv.Atoi(text)
+			if err != nil || index < 1 || index > len(field.Enum) {
+				fmt.Fprintln(w, "Choose a number from the list.")
+				continue
+			}
+			text = field.Enum[index-1]
+		}
+		if _, err := parseField(schema, text, f.required[name]); err != nil {
+			fmt.Fprintln(w, err)
+			continue
+		}
+		value.text = text
+		return nil
+	}
 }
 
 func Picker(ctx context.Context, engine backend.Backend, catalog backend.Catalog, commands ...LauncherCommand) error {
@@ -252,6 +393,9 @@ func Picker(ctx context.Context, engine backend.Backend, catalog backend.Catalog
 		for _, task := range catalog.Automations {
 			if task.ID == selected {
 				if err := RunTask(ctx, engine, task); err != nil {
+					if !prefs.Accessible && task.SetupHint != "" && backend.ExitCode(err) == 2 {
+						break
+					}
 					return err
 				}
 			}

@@ -72,6 +72,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("catalog", help="Emit registry metadata as JSON")
+    profile_parser = commands.add_parser("profile-check", help="Check a selected system profile")
+    profile_parser.add_argument("automation_id")
+    profile_parser.add_argument("profile")
     worker_parser = commands.add_parser("worker", help="Run a v2 JSON Lines worker")
     worker_parser.add_argument("automation_id", help="Registered automation identifier")
     worker_parser.add_argument("--input-json", help="Inline JSON input instead of stdin")
@@ -107,6 +110,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         json.dump(build_catalog(), sys.stdout, ensure_ascii=False)
         sys.stdout.write("\n")
         sys.stdout.flush()
+        return 0
+
+    if options.command == "profile-check":
+        from r10n_backend.registry import profile_issue
+
+        json.dump({"issue": profile_issue(options.automation_id, options.profile)}, sys.stdout)
+        sys.stdout.write("\n")
         return 0
 
     if options.command == "pdf-inspect":

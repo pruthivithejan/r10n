@@ -17,9 +17,18 @@ r10n
 ```
 
 Use `/` to search, arrow keys to move, and Enter to select or advance through
-forms. Press Escape or Ctrl+C to go back or cancel the active operation. The
-UI reviews resolved inputs before execution, shows progress and artifacts, and
-reports errors in plain text.
+forms. For existing files and folders, the picker opens in the directory where
+you ran r10n. Each file input lists only its supported formats. Select a
+folder to browse it, press Left to go to its parent, or
+press `.` to toggle hidden entries. Use **Use this folder** to select the current
+folder, or **Skip this input** when the file is optional. Output fields accept
+new filenames and directories.
+
+The sidebar below the r10n logo shows the current step, missing inputs, and
+setup instructions for automations that need a profile or configuration file.
+Use Shift+Tab to return to an earlier step and Escape or Ctrl+C to cancel.
+Review resolved inputs before confirming the run. The terminal then shows
+progress, artifacts, and any errors.
 
 Run a guided form directly with a task name, or use flags for scripting:
 
@@ -42,8 +51,9 @@ r10n --accessible contacts
 r10n --no-motion contacts
 ```
 
-Accessible mode uses linear, screen-reader-friendly prompts and static textual
-progress. Reduced-motion mode keeps the interactive layout but removes animated
+Accessible mode uses linear, screen-reader-friendly prompts, numbered menus
+for selecting files or folders, and static textual progress. Reduced-motion
+mode keeps the interactive layout but removes animated
 spinners. The UI also provides clear key instructions, visible focus, readable
 text statuses, and honors the `NO_COLOR` environment variable.
 

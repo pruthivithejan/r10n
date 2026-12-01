@@ -34,6 +34,10 @@ class TestAutomationRegistry:
             for field_schema in schema["properties"].values():
                 assert field_schema.get("title")
                 assert field_schema.get("description")
+                if field_schema.get("ui:widget") in {"file", "path"}:
+                    extensions = field_schema["ui:extensions"]
+                    assert extensions
+                    assert all(ext.startswith(".") and ext == ext.lower() for ext in extensions)
 
     def test_constraints_are_enforced(self):
         """Registry validation rejects invalid interactive values."""

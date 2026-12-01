@@ -9,9 +9,10 @@ webfont. Glyph assignments and layout rules depend on the original font. Work
 with a font whose license permits modification and your intended use.
 
 Open `r10n sinhala-font` or choose **Convert legacy Sinhala fonts** in the
-native picker. Enter the paths, review the inputs, and confirm. In a source
-checkout, use `uv run --locked r10n sinhala-font`. With an r10n release that
-includes this automation, you can also use `uvx r10n sinhala-font`.
+native picker. Select the font and any conversion files, review the inputs,
+and confirm. In a source checkout, use `uv run --locked r10n sinhala-font`.
+With an r10n release that includes this automation, you can also use
+`uvx r10n sinhala-font`.
 
 ## 1. Inspect the legacy font
 
@@ -119,9 +120,10 @@ glyph combinations outside your checks.
 | `--yes`, `-y` | `false` | Skip confirmation. Validation still runs |
 | `--json` | `false` | Stream JSON Lines with progress, results, and artifact paths |
 
-Leave both mapping and feature files blank to inspect. No system profile or
-external font tools are required. The input font stays intact. If a run's
-output folder already exists, choose another `--output` directory.
+Choose **Skip this input** for both the mapping and feature files to inspect.
+No system profile or external font tools are required. The input font stays
+intact. If a run's output folder already exists, choose another `--output`
+directory.
 
 ## Troubleshooting
 

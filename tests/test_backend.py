@@ -169,6 +169,33 @@ def test_catalog_defaults_follow_system_profiles_and_output_root(
     ] == str(output_root / "images")
 
 
+def test_profile_check_reports_missing_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A profile check reports setup problems without starting an automation."""
+    monkeypatch.setenv("R10N_CONFIG_DIR", str(tmp_path / "settings"))
+    template = tmp_path / "template.pdf"
+    save_settings(
+        Settings(
+            pdf_profiles={
+                "events": PDFProfile(
+                    template_pdf=str(template),
+                    output_directory=str(tmp_path / "output"),
+                    fields={"name": PDFField(x=100, y=200, font_size=18)},
+                ),
+            }
+        )
+    )
+    result = run_backend("profile-check", "--", "fill-pdfs", "events")
+    assert result.returncode == 0
+    assert "template PDF is missing" in json.loads(result.stdout)["issue"]
+    assert not (tmp_path / "output").exists()
+    template.touch()
+    result = run_backend("profile-check", "--", "fill-pdfs", "events")
+    assert result.returncode == 0
+    assert json.loads(result.stdout) == {"issue": ""}
+
+
 def test_catalog_keeps_automation_and_cli_imports_lazy() -> None:
     """Importing and exporting the catalog loads neither CLI nor automations."""
     result = subprocess.run(

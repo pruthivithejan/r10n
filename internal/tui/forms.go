@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -75,25 +77,59 @@ func parseField(field backend.Field, text string, required bool) (any, error) {
 	return value, nil
 }
 
-func inputForm(task backend.Automation) (*huh.Form, func() (map[string]any, error), error) {
+type formInputs struct {
+	task     backend.Automation
+	required map[string]bool
+	values   map[string]*fieldValue
+	pickers  map[string]*pathPicker
+}
+
+func fieldTitle(name string, schema backend.Field) string {
+	if schema.Title == "" {
+		return SafeText(strings.ReplaceAll(name, "_", " "))
+	}
+	return SafeText(schema.Title)
+}
+
+func inputForm(task backend.Automation) (*huh.Form, *formInputs, error) {
 	required := map[string]bool{}
 	for _, name := range task.InputSchema.Required {
 		required[name] = true
 	}
-	values := map[string]*fieldValue{}
+	inputs := &formInputs{task: task, required: required, values: map[string]*fieldValue{}, pickers: map[string]*pathPicker{}}
+	var directory string
 	fields := make([]huh.Field, 0, len(task.FieldOrder))
-	for _, name := range task.FieldOrder {
+	for index, name := range task.FieldOrder {
 		schema := task.InputSchema.Properties[name]
 		scalar, nullable := schema.Scalar()
 		value := &fieldValue{}
-		values[name] = value
-		title := schema.Title
-		if title == "" {
-			title = strings.ReplaceAll(name, "_", " ")
+		inputs.values[name] = value
+		title := fieldTitle(name, schema)
+		description := SafeText(schema.Description)
+		if schema.Default != nil && scalar.Type != "boolean" {
+			value.text = fmt.Sprint(schema.Default)
 		}
-		description := schema.Description
+		if isExistingPath(schema.Widget) {
+			if directory == "" {
+				var err error
+				directory, err = os.Getwd()
+				if err != nil {
+					return nil, nil, fmt.Errorf("open working directory: %w", err)
+				}
+			}
+			picker := &pathPicker{
+				field: schema, name: name, title: title, description: description,
+				directory: directory, value: &value.text, defaultPath: value.text, optional: nullable,
+			}
+			if slices.Contains(task.FieldOrder[:index], schema.PairedWith) {
+				picker.check = func(path string) error { return inputs.checkPair(name, path) }
+			}
+			inputs.pickers[name] = picker
+			fields = append(fields, picker)
+			continue
+		}
 		if nullable {
-			description += " (optional; leave blank to omit)"
+			description += " (optional, leave blank to omit)"
 		}
 		if scalar.Type == "boolean" {
 			value.flag, _ = schema.Default.(bool)
@@ -101,13 +137,10 @@ func inputForm(task backend.Automation) (*huh.Form, func() (map[string]any, erro
 				Description(description).Value(&value.flag).Affirmative("Yes").Negative("No"))
 			continue
 		}
-		if schema.Default != nil {
-			value.text = fmt.Sprint(schema.Default)
-		}
 		if len(scalar.Enum) > 0 {
 			options := make([]huh.Option[string], 0, len(scalar.Enum))
 			for _, option := range scalar.Enum {
-				options = append(options, huh.NewOption(option, option))
+				options = append(options, huh.NewOption(pathLabel(option), option))
 			}
 			fields = append(fields, huh.NewSelect[string]().Key(name).Title(title).
 				Description(description).Options(options...).Value(&value.text))
@@ -128,24 +161,58 @@ func inputForm(task backend.Automation) (*huh.Form, func() (map[string]any, erro
 		groups = append(groups, huh.NewGroup(field).
 			Title(fmt.Sprintf("Step %d/%d", index+1, len(fields))))
 	}
-	collect := func() (map[string]any, error) {
-		payload := map[string]any{}
-		for _, name := range task.FieldOrder {
-			schema := task.InputSchema.Properties[name]
-			scalar, _ := schema.Scalar()
-			if scalar.Type == "boolean" {
-				payload[name] = values[name].flag
-				continue
-			}
-			value, err := parseField(schema, values[name].text, required[name])
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", name, err)
-			}
-			payload[name] = value
+	return huh.NewForm(groups...), inputs, nil
+}
+
+func (f *formInputs) checkPair(name, text string) error {
+	other := f.task.InputSchema.Properties[name].PairedWith
+	if paired, ok := f.values[other]; ok && (text == "") != (paired.text == "") {
+		title := fieldTitle(other, f.task.InputSchema.Properties[other])
+		if text == "" {
+			return fmt.Errorf("choose this file or go back and skip %s", title)
 		}
-		return payload, nil
+		return fmt.Errorf("go back and choose %s, or skip both files", title)
 	}
-	return huh.NewForm(groups...), collect, nil
+	return nil
+}
+
+func (f *formInputs) profileName() string {
+	for _, name := range f.task.FieldOrder {
+		if f.task.InputSchema.Properties[name].Widget == backend.ProfileWidget {
+			return f.values[name].text
+		}
+	}
+	return ""
+}
+
+func (f *formInputs) value(name string) (any, error) {
+	schema := f.task.InputSchema.Properties[name]
+	scalar, _ := schema.Scalar()
+	value := f.values[name]
+	if scalar.Type == "boolean" {
+		return value.flag, nil
+	}
+	if picker := f.pickers[name]; picker != nil {
+		if err := picker.validate(value.text); err != nil {
+			return nil, err
+		}
+	}
+	return parseField(schema, value.text, f.required[name])
+}
+
+func (f *formInputs) collect() (map[string]any, error) {
+	payload := make(map[string]any, len(f.values))
+	for _, name := range f.task.FieldOrder {
+		if err := f.checkPair(name, f.values[name].text); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		value, err := f.value(name)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		payload[name] = value
+	}
+	return payload, nil
 }
 
 // RunForm runs a reusable Huh form with r10n's keyboard, accessibility and brand settings.

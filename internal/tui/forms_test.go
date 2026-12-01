@@ -58,11 +58,11 @@ func TestInputFormDefaults(t *testing.T) {
 			"optional": {AnyOf: []backend.Field{{Type: "string"}, {Type: "null"}}},
 			"format":   {Type: "string", Enum: []string{"webp", "png"}, Default: "webp"},
 		}}}
-	_, collect, err := inputForm(task)
+	_, inputs, err := inputForm(task)
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload, err := collect()
+	payload, err := inputs.collect()
 	if err != nil {
 		t.Fatal(err)
 	}

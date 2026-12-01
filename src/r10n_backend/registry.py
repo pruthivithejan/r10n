@@ -33,7 +33,7 @@ class ContactsInput(AutomationInput):
         ...,
         min_length=1,
         description="Text file containing one phone number per line",
-        json_schema_extra={"ui:widget": "file"},
+        json_schema_extra={"ui:widget": "file", "ui:extensions": [".txt"]},
     )
     output_file: str = Field(
         "r10n-output/contacts.vcf",
@@ -49,11 +49,18 @@ class FillPdfsInput(AutomationInput):
     recipients_file: str = Field(
         ...,
         min_length=1,
-        description="CSV or TXT recipient data",
-        json_schema_extra={"ui:widget": "file"},
+        description="CSV, XLSX, or TXT recipient data",
+        json_schema_extra={"ui:widget": "file", "ui:extensions": [".csv", ".xlsx", ".txt"]},
     )
     config_profile: str = Field(
-        "default", min_length=1, description="Saved PDF template profile name"
+        "default",
+        min_length=1,
+        title="PDF profile",
+        description="Saved PDF template profile",
+        json_schema_extra={
+            "ui:widget": "profile",
+            "ui:setup": "Create or update a profile with r10n configure.",
+        },
     )
 
 
@@ -69,7 +76,7 @@ class ImagesInput(AutomationInput):
     output_directory: str = Field(
         "r10n-output/images",
         description="Directory for optimized WebP images",
-        json_schema_extra={"ui:widget": "directory"},
+        json_schema_extra={"ui:widget": "save_directory"},
     )
     quality: int = Field(85, ge=1, le=100, description="WebP quality percentage")
     max_size_mb: float = Field(1.0, gt=0, description="Maximum output size in megabytes")
@@ -84,7 +91,7 @@ class WebsiteImagesInput(AutomationInput):
     output_directory: str = Field(
         "r10n-output/website-images",
         description="Directory for downloaded images",
-        json_schema_extra={"ui:widget": "directory"},
+        json_schema_extra={"ui:widget": "save_directory"},
     )
     output_format: Literal["webp", "jpg", "png"] = Field(
         "webp", description="Converted image format"
@@ -101,7 +108,7 @@ class LogosInput(AutomationInput):
     output_directory: str = Field(
         "r10n-output/logos",
         description="Directory for downloaded SVG files",
-        json_schema_extra={"ui:widget": "directory"},
+        json_schema_extra={"ui:widget": "save_directory"},
     )
     timeout: int = Field(5, ge=1, description="Request timeout in seconds")
     max_candidates: int = Field(20, ge=1, description="Maximum candidate URLs per logo")
@@ -112,23 +119,32 @@ class LogosInput(AutomationInput):
 class EmailInput(AutomationInput):
     """Inputs for sending personalized email."""
 
-    smtp_profile: str = Field("default", min_length=1, description="Saved system SMTP profile")
+    smtp_profile: str = Field(
+        "default",
+        min_length=1,
+        title="SMTP profile",
+        description="Saved system SMTP profile",
+        json_schema_extra={
+            "ui:widget": "profile",
+            "ui:setup": "Create an SMTP profile with this command.\nr10n config add-smtp-profile <name>",
+        },
+    )
     recipients_file: str = Field(
         ...,
         min_length=1,
         description="CSV containing Name and Email columns",
-        json_schema_extra={"ui:widget": "file"},
+        json_schema_extra={"ui:widget": "file", "ui:extensions": [".csv"]},
     )
     body_file: str = Field(
         ...,
         min_length=1,
         description="Plain-text email body template",
-        json_schema_extra={"ui:widget": "file"},
+        json_schema_extra={"ui:widget": "file", "ui:extensions": [".txt"]},
     )
     attachments_directory: str = Field(
         "r10n-output/fill-pdfs",
-        description="Directory containing personalized PDF attachments",
-        json_schema_extra={"ui:widget": "directory"},
+        description="Directory containing PDF attachments. The default can be used without attachments.",
+        json_schema_extra={"ui:widget": "directory", "ui:allow_missing_default": True},
     )
 
 
@@ -143,7 +159,7 @@ class ColorsInput(AutomationInput):
     file: str | None = Field(
         None,
         description="Optional single CSS file; takes precedence over the directory",
-        json_schema_extra={"ui:widget": "file"},
+        json_schema_extra={"ui:widget": "file", "ui:extensions": [".css"]},
     )
     dry_run: bool = Field(True, description="Preview changes without writing files")
     create_backups: bool = Field(True, description="Create .bak files before modifying CSS")
@@ -179,12 +195,12 @@ class ValidateCsvInput(AutomationInput):
         ...,
         min_length=1,
         description="CSV file to validate",
-        json_schema_extra={"ui:widget": "file"},
+        json_schema_extra={"ui:widget": "file", "ui:extensions": [".csv"]},
     )
     schema_file: str | None = Field(
         None,
         description="Optional r10n JSON validation schema",
-        json_schema_extra={"ui:widget": "file"},
+        json_schema_extra={"ui:widget": "file", "ui:extensions": [".json"]},
     )
     strict: bool = Field(False, description="Treat warnings as validation failures")
     trim_whitespace: bool = Field(True, description="Trim values before validating")
@@ -237,17 +253,17 @@ class MarkdownToPdfInput(AutomationInput):
         ...,
         min_length=1,
         description="Markdown file or directory",
-        json_schema_extra={"ui:widget": "path"},
+        json_schema_extra={"ui:widget": "path", "ui:extensions": [".md", ".markdown"]},
     )
     output_path: str | None = Field(
         None,
         description="Optional output PDF or directory; generated beside the input by default",
-        json_schema_extra={"ui:widget": "path"},
+        json_schema_extra={"ui:widget": "save_path"},
     )
     css_file: str | None = Field(
         None,
         description="CSS file with supported typography and color styles",
-        json_schema_extra={"ui:widget": "file"},
+        json_schema_extra={"ui:widget": "file", "ui:extensions": [".css"]},
     )
     page_size: Literal["A4", "Letter", "Legal"] = Field("A4", description="PDF page size")
     include_toc: bool = Field(False, description="Include a linked table of contents")
@@ -262,25 +278,34 @@ class SinhalaFontInput(AutomationInput):
         ...,
         min_length=1,
         description="Legacy static TrueType font (.ttf)",
-        json_schema_extra={"ui:widget": "file"},
+        json_schema_extra={"ui:widget": "file", "ui:extensions": [".ttf"]},
     )
     mapping_file: str | None = Field(
         None,
         min_length=1,
-        description="Reviewed JSON mapping and shaping checks. Leave both files blank to inspect",
-        json_schema_extra={"ui:widget": "file"},
+        description="Reviewed JSON mapping and shaping checks",
+        json_schema_extra={
+            "ui:widget": "file",
+            "ui:extensions": [".json"],
+            "ui:paired_with": "features_file",
+            "ui:setup": "Skip both conversion files to make a specimen and mapping template first.",
+        },
     )
     features_file: str | None = Field(
         None,
         min_length=1,
         description="OpenType feature source (.fea), supplied with the mapping",
-        json_schema_extra={"ui:widget": "file"},
+        json_schema_extra={
+            "ui:widget": "file",
+            "ui:extensions": [".fea"],
+            "ui:paired_with": "mapping_file",
+        },
     )
     output_directory: str = Field(
         "r10n-output/sinhala-font",
         min_length=1,
         description="Parent directory for the specimen or Unicode font artifacts",
-        json_schema_extra={"ui:widget": "directory"},
+        json_schema_extra={"ui:widget": "save_directory"},
     )
 
 
@@ -394,17 +419,49 @@ def _run_contacts(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
     return result
 
 
+def _profile_name(requested: str, active: str | None) -> str:
+    return active if requested == "default" and active else requested
+
+
+def profile_issue(automation_id: str, requested: str) -> str:
+    """Check a selected profile without running its automation.
+
+    Args:
+        automation_id: The automation that uses the profile.
+        requested: The profile name selected in the interactive form.
+
+    Returns:
+        An actionable setup message or an empty string when ready.
+    """
+    settings = load_settings()
+    if automation_id == "fill-pdfs":
+        name = _profile_name(requested, settings.active_pdf_profile)
+        pdf_profile = settings.pdf_profiles.get(name)
+        if pdf_profile is None:
+            return "Create a PDF template profile with r10n configure."
+        if not Path(pdf_profile.template_pdf).is_file():
+            return "The profile's template PDF is missing.\nr10n configure --name <profile>"
+    elif automation_id == "email":
+        from r10n_backend.secrets import get_secret
+
+        name = _profile_name(requested, settings.active_smtp_profile)
+        if name not in settings.smtp_profiles:
+            return "Create an SMTP profile with r10n config add-smtp-profile <name>."
+        try:
+            if get_secret(name) is None:
+                return "SMTP password missing.\nr10n config set-secret <profile>"
+        except Exception:
+            return "Cannot read the SMTP password. Check the OS credential store."
+    return ""
+
+
 def _run_fill_pdfs(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
     from r10n_backend.automations.fill_pdfs import fill_certificates_from_config
     from r10n_backend.settings import load_settings
 
     values = FillPdfsInput.model_validate(inputs)
     preferences = load_settings()
-    profile_name = (
-        preferences.active_pdf_profile
-        if values.config_profile == "default" and preferences.active_pdf_profile
-        else values.config_profile
-    )
+    profile_name = _profile_name(values.config_profile, preferences.active_pdf_profile)
     profile = preferences.pdf_profiles.get(profile_name)
     if profile is None:
         raise ValueError(
@@ -527,11 +584,7 @@ def _run_email(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
 
     values = EmailInput.model_validate(inputs)
     preferences = load_settings()
-    profile_name = (
-        preferences.active_smtp_profile
-        if values.smtp_profile == "default" and preferences.active_smtp_profile
-        else values.smtp_profile
-    )
+    profile_name = _profile_name(values.smtp_profile, preferences.active_smtp_profile)
     profile = preferences.smtp_profiles.get(profile_name)
     if profile is None:
         raise ValueError(

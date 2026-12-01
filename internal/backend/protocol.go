@@ -40,18 +40,32 @@ type Schema struct {
 	Required   []string         `json:"required"`
 }
 
-// Field contains the scalar JSON Schema features used by current input models.
+type Widget string
+
+const (
+	FileWidget      Widget = "file"
+	DirectoryWidget Widget = "directory"
+	PathWidget      Widget = "path"
+	ProfileWidget   Widget = "profile"
+)
+
+// Field contains the scalar JSON Schema features and form hints used by input models.
 type Field struct {
-	Type             string   `json:"type"`
-	Title            string   `json:"title"`
-	Description      string   `json:"description"`
-	Default          any      `json:"default"`
-	Enum             []string `json:"enum"`
-	AnyOf            []Field  `json:"anyOf"`
-	Minimum          *float64 `json:"minimum"`
-	Maximum          *float64 `json:"maximum"`
-	ExclusiveMinimum *float64 `json:"exclusiveMinimum"`
-	MinLength        int      `json:"minLength"`
+	Type                string   `json:"type"`
+	Title               string   `json:"title"`
+	Description         string   `json:"description"`
+	Default             any      `json:"default"`
+	Enum                []string `json:"enum"`
+	AnyOf               []Field  `json:"anyOf"`
+	Minimum             *float64 `json:"minimum"`
+	Maximum             *float64 `json:"maximum"`
+	ExclusiveMinimum    *float64 `json:"exclusiveMinimum"`
+	MinLength           int      `json:"minLength"`
+	Widget              Widget   `json:"ui:widget"`
+	Extensions          []string `json:"ui:extensions"`
+	Setup               string   `json:"ui:setup"`
+	PairedWith          string   `json:"ui:paired_with"`
+	AllowMissingDefault bool     `json:"ui:allow_missing_default"`
 }
 
 // Scalar resolves nullable fields without discarding the outer default/label.
@@ -87,6 +101,21 @@ func (b Backend) LoadCatalog(ctx context.Context) (Catalog, error) {
 		return catalog, fmt.Errorf("backend version %s does not match native version %s; reinstall the complete bundle or sync the source environment", catalog.Version, r10n.Version)
 	}
 	return catalog, err
+}
+
+// ProfileIssue checks the selected profile without returning credentials or running a worker.
+func (b Backend) ProfileIssue(ctx context.Context, automation, profile string) (string, error) {
+	raw, err := b.Command(ctx, "profile-check", "--", automation, profile).Output()
+	if err != nil {
+		return "", fmt.Errorf("check system profile: %w", err)
+	}
+	var result struct {
+		Issue string `json:"issue"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return "", errors.New("invalid profile status from backend")
+	}
+	return result.Issue, nil
 }
 
 // ParseCatalog validates the same registry contract for direct and native probes.

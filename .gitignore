@@ -65,5 +65,5 @@ workspace/
 /r10n
 internal/backend/payload/backend.bin
 
-# Private implementation handoff
-/UI_REDESIGN_PLAN.md
+r10n-output/
+/crush/
