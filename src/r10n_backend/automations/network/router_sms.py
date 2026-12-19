@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from r10n_backend.secrets import require_keyring
 from r10n_backend.settings import settings_directory
 
 SERVICE = "r10n:router-sms"
@@ -42,13 +43,7 @@ def load_profile() -> dict[str, str] | None:
 
 
 def _keyring() -> Any:
-    try:
-        import keyring
-    except ImportError as error:
-        raise RuntimeError("An OS credential store is required for router setup") from error
-    if getattr(keyring.get_keyring(), "priority", 0) <= 0:
-        raise RuntimeError("An OS credential store is required for router setup")
-    return keyring
+    return require_keyring("An OS credential store is required for router setup")
 
 
 def save_profile(address: str, username: str, password: str) -> None:

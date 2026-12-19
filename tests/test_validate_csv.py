@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from r10n_backend.automations.validate_csv import (
+from r10n_backend.automations.utilities.validate_csv import (
     CsvValidator,
     ValidationConfig,
     ValidationResult,

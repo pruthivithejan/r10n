@@ -5,10 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import tempfile
 from collections.abc import Sequence
 from importlib.metadata import version
-from pathlib import Path
 from typing import Any
 
 
@@ -92,7 +90,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     options = parser.parse_args(argv)
 
     if options.command == "router-sms":
-        from r10n_backend.router_sms import perform
+        from r10n_backend.automations.network.router_sms import perform
 
         try:
             result = perform(json.load(sys.stdin))
@@ -120,12 +118,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if options.command == "pdf-inspect":
+        from r10n_backend.automations.documents.fill_pdfs import inspect_pdf
+
         result = inspect_pdf(options.template, options.recipients)
         json.dump(result, sys.stdout, ensure_ascii=False)
         sys.stdout.write("\n")
         return 0
 
     if options.command == "pdf-preview":
+        from r10n_backend.automations.documents.fill_pdfs import preview_pdf
+
         result = preview_pdf(json.load(sys.stdin))
         json.dump(result, sys.stdout, ensure_ascii=False)
         sys.stdout.write("\n")
@@ -152,67 +154,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     from r10n_backend.worker import worker_main
 
     return worker_main(options.automation_id, options.input_json)
-
-
-def inspect_pdf(template: str, recipients: str | None = None) -> dict[str, Any]:
-    """Return the first-page dimensions and merge-field names for terminal setup."""
-    from pypdf import PdfReader
-
-    from r10n_backend.automations.fill_pdfs import load_recipients
-
-    template_path = Path(template).expanduser().resolve()
-    reader = PdfReader(template_path)
-    page = reader.pages[0]
-    fields = []
-    sample = {}
-    if recipients:
-        rows = load_recipients(str(Path(recipients).expanduser().resolve()))
-        if rows:
-            sample = {str(key): str(value) for key, value in rows[0].items()}
-            fields = sorted(
-                key
-                for key in sample
-                if key.lower() not in {"email", "e-mail", "email_address", "email address"}
-            )
-    return {
-        "template_pdf": str(template_path),
-        "page_width": float(page.mediabox.width),
-        "page_height": float(page.mediabox.height),
-        "fields": fields,
-        "sample": sample,
-    }
-
-
-def preview_pdf(payload: dict[str, Any]) -> dict[str, Any]:
-    """Render a private PDF sample into a low-resolution terminal-safe preview."""
-    import pypdfium2 as pdfium
-
-    from r10n_backend.automations.fill_pdfs import fill_certificate
-
-    template = str(Path(payload["template_pdf"]).expanduser().resolve())
-    profile = payload["profile"]
-    sample = dict(payload.get("sample", {}))
-    for field_name in profile.get("fields", {}):
-        sample.setdefault(field_name, field_name.replace("_", " ").title())
-    with tempfile.TemporaryDirectory(prefix="r10n-pdf-preview-") as directory:
-        preview_path = Path(directory) / "preview.pdf"
-        fill_certificate(template, profile, sample, str(preview_path))
-        document = pdfium.PdfDocument(str(preview_path))
-        try:
-            bitmap = document[0].render(scale=0.4).to_pil().convert("L")
-            bitmap.thumbnail((72, 20))
-            ramp = " .:-=+*#%@"
-            width, height = bitmap.size
-            lines = [
-                "".join(
-                    ramp[min(len(ramp) - 1, bitmap.getpixel((x, y)) * len(ramp) // 256)]
-                    for x in range(width)
-                )
-                for y in range(height)
-            ]
-        finally:
-            document.close()
-    return {"ascii_preview": "\n".join(lines), "width": width, "height": height}
 
 
 if __name__ == "__main__":

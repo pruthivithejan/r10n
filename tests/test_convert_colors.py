@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from r10n_backend.automations.convert_colors import (
+from r10n_backend.automations.design.convert_colors import (
     convert_colors,
     expand_hex,
     find_css_files,
@@ -529,7 +529,7 @@ class TestUvxCompatibility:
 
     def test_module_import(self):
         """Test module can be imported."""
-        from r10n_backend.automations import convert_colors as mod
+        from r10n_backend.automations.design import convert_colors as mod
 
         assert hasattr(mod, "convert_colors")
         assert hasattr(mod, "process_file")

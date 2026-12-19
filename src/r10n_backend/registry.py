@@ -407,7 +407,7 @@ def normalize_result(result: Any) -> dict[str, Any]:
 
 
 def _run_contacts(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.generate_contacts import generate_vcf_from_file
+    from r10n_backend.automations.utilities.generate_contacts import generate_vcf_from_file
 
     values = ContactsInput.model_validate(inputs)
     emit("progress", {"current": 0, "total": 1, "message": "Generating VCF contacts"})
@@ -456,7 +456,7 @@ def profile_issue(automation_id: str, requested: str) -> str:
 
 
 def _run_fill_pdfs(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.fill_pdfs import fill_certificates_from_config
+    from r10n_backend.automations.documents.fill_pdfs import fill_certificates_from_config
     from r10n_backend.settings import load_settings
 
     values = FillPdfsInput.model_validate(inputs)
@@ -483,7 +483,7 @@ def _run_fill_pdfs(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
 
 
 def _run_images(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.optimize_images import optimize_images
+    from r10n_backend.automations.design.optimize_images import optimize_images
 
     values = ImagesInput.model_validate(inputs)
     emit("log", {"message": "Optimizing images"})
@@ -507,7 +507,7 @@ def _run_images(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
 
 
 def _run_website_images(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.download_website_images import download_website_images
+    from r10n_backend.automations.design.download_website_images import download_website_images
 
     values = WebsiteImagesInput.model_validate(inputs)
     emit("log", {"message": f"Crawling {values.url}"})
@@ -544,7 +544,7 @@ def _run_website_images(inputs: BaseModel, emit: EventCallback) -> dict[str, Any
 
 
 def _run_logos(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.download_logos import download_logos, parse_logo_names
+    from r10n_backend.automations.design.download_logos import download_logos, parse_logo_names
 
     values = LogosInput.model_validate(inputs)
     names = parse_logo_names(values.names)
@@ -578,7 +578,7 @@ def _run_logos(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
 
 
 def _run_email(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.send_same_email import send_from_profile
+    from r10n_backend.automations.network.send_same_email import send_from_profile
     from r10n_backend.secrets import get_secret
     from r10n_backend.settings import load_settings
 
@@ -623,7 +623,7 @@ def _run_email(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
 
 
 def _run_colors(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.convert_colors import convert_colors
+    from r10n_backend.automations.design.convert_colors import convert_colors
 
     values = ColorsInput.model_validate(inputs)
     emit("log", {"message": "Scanning CSS color values"})
@@ -641,7 +641,7 @@ def _run_colors(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
 
 
 def _run_rename(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.rename_files import rename_files
+    from r10n_backend.automations.utilities.rename_files import rename_files
 
     values = RenameInput.model_validate(inputs)
     emit("log", {"message": "Previewing renames" if values.dry_run else "Renaming files"})
@@ -667,7 +667,11 @@ def _run_rename(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
 
 
 def _run_validate(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.validate_csv import clean_csv, generate_report, validate_csv
+    from r10n_backend.automations.utilities.validate_csv import (
+        clean_csv,
+        generate_report,
+        validate_csv,
+    )
 
     values = ValidateCsvInput.model_validate(inputs)
     emit("log", {"message": "Validating CSV rows"})
@@ -692,7 +696,10 @@ def _run_validate(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
 
 
 def _run_markdown_to_pdf(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.markdown_to_pdf import convert_directory, convert_markdown_to_pdf
+    from r10n_backend.automations.documents.markdown_to_pdf import (
+        convert_directory,
+        convert_markdown_to_pdf,
+    )
 
     values = MarkdownToPdfInput.model_validate(inputs)
     source = Path(values.input_path)
@@ -722,7 +729,7 @@ def _run_markdown_to_pdf(inputs: BaseModel, emit: EventCallback) -> dict[str, An
 
 
 def _run_video(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.asset_video import create_asset_video
+    from r10n_backend.automations.design.asset_video import create_asset_video
 
     values = VideoInput.model_validate(inputs)
     emit("log", {"message": "Discovering images and PDFs"})
@@ -758,7 +765,7 @@ def _run_video(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
 
 
 def _run_sinhala_font(inputs: BaseModel, emit: EventCallback) -> dict[str, Any]:
-    from r10n_backend.automations.sinhala_font import process_sinhala_font
+    from r10n_backend.automations.design.sinhala_font import process_sinhala_font
 
     values = SinhalaFontInput.model_validate(inputs)
 

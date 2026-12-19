@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from r10n_backend.automations.fill_pdfs import (
+from r10n_backend.automations.documents.fill_pdfs import (
     create_text_overlay,
     fill_certificate,
     generate_certificates,
@@ -302,7 +302,7 @@ class TestRegisterFuturaFont:
 
         # This may fail due to actual font loading, but we test the flow
         # In real tests, we'd mock pdfmetrics.registerFont
-        with patch("r10n_backend.automations.fill_pdfs.pdfmetrics.registerFont"):
+        with patch("r10n_backend.automations.documents.fill_pdfs.pdfmetrics.registerFont"):
             result = register_futura_font()
             # Result depends on whether the font file is actually valid
             assert isinstance(result, bool)
@@ -700,7 +700,7 @@ class TestUvxCompatibility:
 
     def test_module_import(self):
         """Test module can be imported."""
-        from r10n_backend.automations import fill_pdfs as mod
+        from r10n_backend.automations.documents import fill_pdfs as mod
 
         assert hasattr(mod, "load_recipients")
         assert hasattr(mod, "load_config")
@@ -711,7 +711,7 @@ class TestUvxCompatibility:
 
     def test_fill_certificates_from_file_function_exists(self):
         """Test convenience function exists."""
-        from r10n_backend.automations.fill_pdfs import fill_certificates_from_file
+        from r10n_backend.automations.documents.fill_pdfs import fill_certificates_from_file
 
         assert callable(fill_certificates_from_file)
 

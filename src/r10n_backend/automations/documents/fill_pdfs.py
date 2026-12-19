@@ -5,8 +5,10 @@ import json
 import math
 import os
 import platform
+import tempfile
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 from openpyxl import load_workbook
 from PIL import Image, ImageDraw, ImageFont
@@ -537,19 +539,59 @@ def fill_certificates_from_config(
     )
 
 
-def font_mappings_keys():
-    """Return the list of available font family names for the picker UI."""
-    return [
-        "Helvetica",
-        "Times",
-        "Times-Roman",
-        "Courier",
-        "Arial",
-        "Futura",
-        "sans-serif",
-        "serif",
-        "monospace",
-    ]
+def inspect_pdf(template: str, recipients: str | None = None) -> dict[str, Any]:
+    """Return the first-page dimensions and merge-field names for terminal setup."""
+    template_path = Path(template).expanduser().resolve()
+    reader = PdfReader(template_path)
+    page = reader.pages[0]
+    fields: list[str] = []
+    sample: dict[str, str] = {}
+    if recipients:
+        rows = load_recipients(str(Path(recipients).expanduser().resolve()))
+        if rows:
+            sample = {str(key): str(value) for key, value in rows[0].items()}
+            fields = sorted(
+                key
+                for key in sample
+                if key.lower() not in {"email", "e-mail", "email_address", "email address"}
+            )
+    return {
+        "template_pdf": str(template_path),
+        "page_width": float(page.mediabox.width),
+        "page_height": float(page.mediabox.height),
+        "fields": fields,
+        "sample": sample,
+    }
+
+
+def preview_pdf(payload: dict[str, Any]) -> dict[str, Any]:
+    """Render a private PDF sample into a low-resolution terminal-safe preview."""
+    import pypdfium2 as pdfium
+
+    template = str(Path(payload["template_pdf"]).expanduser().resolve())
+    profile = payload["profile"]
+    sample = dict(payload.get("sample", {}))
+    for field_name in profile.get("fields", {}):
+        sample.setdefault(field_name, field_name.replace("_", " ").title())
+    with tempfile.TemporaryDirectory(prefix="r10n-pdf-preview-") as directory:
+        preview_path = Path(directory) / "preview.pdf"
+        fill_certificate(template, profile, sample, str(preview_path))
+        document = pdfium.PdfDocument(str(preview_path))
+        try:
+            bitmap = document[0].render(scale=0.4).to_pil().convert("L")
+            bitmap.thumbnail((72, 20))
+            ramp = " .:-=+*#%@"
+            width, height = bitmap.size
+            lines = [
+                "".join(
+                    ramp[min(len(ramp) - 1, bitmap.getpixel((x, y)) * len(ramp) // 256)]
+                    for x in range(width)
+                )
+                for y in range(height)
+            ]
+        finally:
+            document.close()
+    return {"ascii_preview": "\n".join(lines), "width": width, "height": height}
 
 
 def fill_certificates_from_file(

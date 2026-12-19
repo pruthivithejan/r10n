@@ -3,7 +3,7 @@
 import re
 from pathlib import Path
 
-from r10n_backend.automations import convert_colors as mod
+from r10n_backend.automations.design import convert_colors as mod
 
 
 def test_hex_and_alpha() -> None:

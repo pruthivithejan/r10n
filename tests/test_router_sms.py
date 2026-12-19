@@ -8,7 +8,7 @@ from urllib.parse import parse_qs
 
 import pytest
 
-from r10n_backend import router_sms
+from r10n_backend.automations.network import router_sms
 
 
 @pytest.fixture

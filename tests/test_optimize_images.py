@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from r10n_backend.automations.optimize_images import (
+from r10n_backend.automations.design.optimize_images import (
     ImageOptimizationConfig,
     ImageOptimizer,
     load_config,

@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from r10n_backend.automations.send_same_email import (
+from r10n_backend.automations.network.send_same_email import (
     SimpleEmailConfig,
     SimpleEmailSender,
     find_matching_certificate,
@@ -468,8 +468,8 @@ class TestFindMatchingCertificate:
 class TestSendSameEmailToAll:
     """Test the send_same_email_to_all convenience function."""
 
-    @patch("r10n_backend.automations.send_same_email.SimpleEmailSender")
-    @patch("r10n_backend.automations.send_same_email.load_simple_config")
+    @patch("r10n_backend.automations.network.send_same_email.SimpleEmailSender")
+    @patch("r10n_backend.automations.network.send_same_email.load_simple_config")
     def test_send_same_email_basic(self, mock_load_config, mock_sender_class):
         """Test basic email sending to all recipients."""
         mock_config = SimpleEmailConfig(
@@ -742,7 +742,7 @@ class TestSendFromProfile:
             return {"sent": 1}
 
         monkeypatch.setattr(
-            "r10n_backend.automations.send_same_email.send_personalized_emails_with_certificates",
+            "r10n_backend.automations.network.send_same_email.send_personalized_emails_with_certificates",
             fake_send,
         )
         progress_calls: list[tuple[int, int]] = []

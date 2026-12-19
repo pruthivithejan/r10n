@@ -8,7 +8,7 @@ from PIL import Image
 from reportlab.pdfgen import canvas
 
 from r10n_backend import deps
-from r10n_backend.automations import asset_video
+from r10n_backend.automations.design import asset_video
 from r10n_backend.deps import find_tool
 
 requires_ffmpeg = pytest.mark.skipif(find_tool("ffmpeg") is None, reason="ffmpeg is not installed")

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from r10n_backend.automations.rename_files import (
+from r10n_backend.automations.utilities.rename_files import (
     FileRenamer,
     RenameConfig,
     RenameResult,

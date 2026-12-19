@@ -15,7 +15,7 @@ import pytest
 from pypdf import PageObject, PdfReader
 from pypdf.generic import ArrayObject, DictionaryObject
 
-from r10n_backend.automations.markdown_to_pdf import (
+from r10n_backend.automations.documents.markdown_to_pdf import (
     MarkdownConverter,
     MarkdownToPdfConfig,
     apply_css_styling,
@@ -575,7 +575,7 @@ class TestUvxCompatibility:
 
     def test_module_import(self):
         """Test module can be imported."""
-        from r10n_backend.automations import markdown_to_pdf as mod
+        from r10n_backend.automations.documents import markdown_to_pdf as mod
 
         assert hasattr(mod, "MarkdownToPdfConfig")
         assert hasattr(mod, "MarkdownConverter")
