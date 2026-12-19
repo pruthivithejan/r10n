@@ -3,7 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
-from r10n_backend.registry import get_automation, list_automations
+from r10n_backend.registry import CATEGORIES, get_automation, list_automations
 from scripts.generate_flag_schema import DESTINATION, render
 
 
@@ -18,13 +18,16 @@ class TestAutomationRegistry:
     """Verify registry metadata and validation contracts."""
 
     def test_ids_are_unique_and_role_aware(self):
-        """Every automation has one stable id and at least one role."""
+        """Every automation has one stable id, canonical category, and at least one role."""
         automations = list_automations()
         ids = [automation.id for automation in automations]
 
         assert len(automations) == 12
         assert len(ids) == len(set(ids))
         assert all(automation.roles for automation in automations)
+        assert all(automation.category in CATEGORIES for automation in automations)
+        order = [CATEGORIES.index(automation.category) for automation in automations]
+        assert order == sorted(order)
 
     def test_models_generate_form_ready_json_schema(self):
         """Every input model exports titled, described JSON Schema fields."""

@@ -2,15 +2,6 @@
 package cli
 
 var flagFieldTypes = map[string]map[string]bool{
-	"contacts": {
-		"input_file":  false,
-		"output_file": false,
-		"prefix":      false,
-	},
-	"fill-pdfs": {
-		"config_profile":  false,
-		"recipients_file": false,
-	},
 	"images": {
 		"input_directory":    false,
 		"max_size_mb":        false,
@@ -35,17 +26,55 @@ var flagFieldTypes = map[string]map[string]bool{
 		"timeout":          false,
 		"write_manifest":   true,
 	},
+	"colors": {
+		"create_backups": true,
+		"dry_run":        true,
+		"file":           false,
+		"path":           false,
+	},
+	"video": {
+		"aspect":          false,
+		"background":      false,
+		"crf":             false,
+		"duration":        false,
+		"fade":            false,
+		"fit":             false,
+		"fps":             false,
+		"input_directory": false,
+		"order":           false,
+		"output_file":     false,
+		"recursive":       true,
+		"size":            false,
+	},
+	"sinhala-font": {
+		"features_file":    false,
+		"input_file":       false,
+		"mapping_file":     false,
+		"output_directory": false,
+	},
+	"fill-pdfs": {
+		"config_profile":  false,
+		"recipients_file": false,
+	},
+	"md2pdf": {
+		"css_file":            false,
+		"include_toc":         true,
+		"input_path":          false,
+		"output_path":         false,
+		"page_size":           false,
+		"recursive":           true,
+		"syntax_highlighting": true,
+	},
 	"email": {
 		"attachments_directory": false,
 		"body_file":             false,
 		"recipients_file":       false,
 		"smtp_profile":          false,
 	},
-	"colors": {
-		"create_backups": true,
-		"dry_run":        true,
-		"file":           false,
-		"path":           false,
+	"contacts": {
+		"input_file":  false,
+		"output_file": false,
+		"prefix":      false,
 	},
 	"rename": {
 		"add_date":        true,
@@ -70,34 +99,5 @@ var flagFieldTypes = map[string]map[string]bool{
 		"schema_file":     false,
 		"strict":          true,
 		"trim_whitespace": true,
-	},
-	"md2pdf": {
-		"css_file":            false,
-		"include_toc":         true,
-		"input_path":          false,
-		"output_path":         false,
-		"page_size":           false,
-		"recursive":           true,
-		"syntax_highlighting": true,
-	},
-	"video": {
-		"aspect":          false,
-		"background":      false,
-		"crf":             false,
-		"duration":        false,
-		"fade":            false,
-		"fit":             false,
-		"fps":             false,
-		"input_directory": false,
-		"order":           false,
-		"output_file":     false,
-		"recursive":       true,
-		"size":            false,
-	},
-	"sinhala-font": {
-		"features_file":    false,
-		"input_file":       false,
-		"mapping_file":     false,
-		"output_directory": false,
 	},
 }
