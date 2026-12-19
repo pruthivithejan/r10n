@@ -18,17 +18,71 @@ import (
 // LauncherCommand adds a native interactive workflow to the automation launcher.
 // Registry automations remain the source of truth for schema-driven tasks.
 type LauncherCommand struct {
-	ID, Title, Description string
-	Run                    func(context.Context) error
+	ID, Title, Description, Category string
+	Roles                            []string
+	Run                              func(context.Context) error
 }
 
 type launcherEntry struct {
-	id, title, description string
+	id, title, description, category string
+	roles                            []string
+}
+
+type categoryGroup struct {
+	name        string
+	description string
+	entries     []launcherEntry
+}
+
+type treeRow struct {
+	isGroup     bool
+	category    string
+	description string
+	count       int
+	expanded    bool
+	entry       launcherEntry
+	last        bool
+}
+
+var categoryDescriptions = map[string]string{
+	"Design":    "Images, logos, video, colors, and fonts",
+	"Documents": "PDF templates and Markdown publishing",
+	"Network":   "Email delivery and router SMS",
+	"Utilities": "Contacts, batch rename, and CSV checks",
+}
+
+func entryCategory(category string) string {
+	if trimmed := strings.TrimSpace(category); trimmed != "" {
+		return trimmed
+	}
+	return "Utilities"
+}
+
+func groupEntries(entries []launcherEntry) []categoryGroup {
+	order := make([]string, 0, 4)
+	byCategory := map[string][]launcherEntry{}
+	for _, entry := range entries {
+		cat := entryCategory(entry.category)
+		if _, exists := byCategory[cat]; !exists {
+			order = append(order, cat)
+		}
+		byCategory[cat] = append(byCategory[cat], entry)
+	}
+	groups := make([]categoryGroup, 0, len(order))
+	for _, name := range order {
+		groups = append(groups, categoryGroup{
+			name:        name,
+			description: categoryDescriptions[name],
+			entries:     byCategory[name],
+		})
+	}
+	return groups
 }
 
 type launcherModel struct {
 	entries     []launcherEntry
 	recent      []string
+	expanded    map[string]bool
 	input       textinput.Model
 	palette     brand.Palette
 	width       int
@@ -54,12 +108,13 @@ func newLauncher(entries []launcherEntry, prefs Preferences, recent ...string) l
 	// A steady cursor avoids distracting animation and respects reduced motion.
 	input.Cursor.SetMode(cursor.CursorStatic)
 	return launcherModel{
-		entries: entries,
-		recent:  recent,
-		input:   input,
-		palette: prefs.Palette,
-		width:   80,
-		height:  24,
+		entries:  entries,
+		recent:   recent,
+		expanded: map[string]bool{},
+		input:    input,
+		palette:  prefs.Palette,
+		width:    80,
+		height:   24,
 	}
 }
 
@@ -89,20 +144,99 @@ func currentLocation() string {
 	return directory
 }
 
-func (m launcherModel) matches() []launcherEntry {
+func (m launcherModel) searchQuery() string {
+	query := strings.ToLower(strings.TrimSpace(m.input.Value()))
+	return strings.TrimSpace(strings.TrimPrefix(query, "/"))
+}
+
+func (m launcherModel) treeRows() []treeRow {
 	if !m.dialog {
 		return nil
 	}
-	query := strings.ToLower(strings.TrimSpace(m.input.Value()))
-	query = strings.TrimSpace(strings.TrimPrefix(query, "/"))
-	var matches []launcherEntry
+	query := m.searchQuery()
+	var filtered []launcherEntry
 	for _, entry := range m.entries {
-		haystack := strings.ToLower(entry.id + " " + entry.title + " " + entry.description)
+		if query == "" {
+			filtered = append(filtered, entry)
+			continue
+		}
+		haystack := strings.ToLower(
+			entry.id + " " + entry.title + " " + entry.description + " " +
+				entryCategory(entry.category) + " " + strings.Join(entry.roles, " "),
+		)
 		if strings.Contains(haystack, query) {
-			matches = append(matches, entry)
+			filtered = append(filtered, entry)
 		}
 	}
-	return matches
+	groups := groupEntries(filtered)
+	rows := make([]treeRow, 0, len(groups)+len(filtered))
+	for _, group := range groups {
+		expanded := query != "" || m.expanded[group.name]
+		rows = append(rows, treeRow{
+			isGroup:     true,
+			category:    group.name,
+			description: group.description,
+			count:       len(group.entries),
+			expanded:    expanded,
+		})
+		if expanded {
+			for index, entry := range group.entries {
+				rows = append(rows, treeRow{
+					category: group.name,
+					entry:    entry,
+					last:     index == len(group.entries)-1,
+				})
+			}
+		}
+	}
+	return rows
+}
+
+func (m launcherModel) isSelectable(rows []treeRow, index int) bool {
+	if index < 0 || index >= len(rows) {
+		return false
+	}
+	if m.searchQuery() != "" {
+		return !rows[index].isGroup
+	}
+	return true
+}
+
+func (m launcherModel) firstSelectable(rows []treeRow) int {
+	for i := range rows {
+		if m.isSelectable(rows, i) {
+			return i
+		}
+	}
+	return 0
+}
+
+func (m launcherModel) moveActive(rows []treeRow, delta int) int {
+	if len(rows) == 0 {
+		return 0
+	}
+	next := m.active + delta
+	for next >= 0 && next < len(rows) {
+		if m.isSelectable(rows, next) {
+			return next
+		}
+		next += delta
+	}
+	return m.active
+}
+
+func (m launcherModel) withExpanded(category string, open bool) launcherModel {
+	next := make(map[string]bool, len(m.expanded)+1)
+	for k, v := range m.expanded {
+		next[k] = v
+	}
+	if open {
+		next[category] = true
+	} else {
+		delete(next, category)
+	}
+	m.expanded = next
+	return m
 }
 
 func (m launcherModel) recentEntries() []launcherEntry {
@@ -129,13 +263,15 @@ func (m launcherModel) recentEntries() []launcherEntry {
 func (m launcherModel) openDialog(query string) launcherModel {
 	m.dialog = true
 	m.input.SetValue(query)
-	m.active, m.message = 0, ""
+	m.message = ""
+	m.active = m.firstSelectable(m.treeRows())
 	return m
 }
 
 func (m launcherModel) closeDialog() launcherModel {
 	m.dialog = false
 	m.input.SetValue("")
+	m.expanded = map[string]bool{}
 	m.active, m.message = 0, ""
 	return m
 }
@@ -187,34 +323,77 @@ func (m launcherModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		rows := m.treeRows()
+		searching := m.searchQuery() != ""
 		switch msg.String() {
 		case "esc":
 			return m.closeDialog(), nil
 		case "up", "shift+tab":
-			if m.active > 0 {
-				m.active--
-			}
+			m.active = m.moveActive(rows, -1)
 			return m, nil
 		case "down", "tab":
-			if matches := m.matches(); m.active+1 < len(matches) {
-				m.active++
-			}
+			m.active = m.moveActive(rows, 1)
 			return m, nil
+		case "right":
+			if !searching && len(rows) > 0 {
+				idx := min(m.active, len(rows)-1)
+				row := rows[idx]
+				if row.isGroup {
+					if !row.expanded {
+						m = m.withExpanded(row.category, true)
+					} else if idx+1 < len(rows) && !rows[idx+1].isGroup {
+						m.active = idx + 1
+					}
+					return m, nil
+				}
+			}
+		case "left":
+			if !searching && len(rows) > 0 {
+				idx := min(m.active, len(rows)-1)
+				row := rows[idx]
+				if row.isGroup {
+					if row.expanded {
+						m = m.withExpanded(row.category, false)
+					}
+					return m, nil
+				}
+				for parent := idx - 1; parent >= 0; parent-- {
+					if rows[parent].isGroup && rows[parent].category == row.category {
+						m.active = parent
+						break
+					}
+				}
+				return m, nil
+			}
 		case "enter":
-			matches := m.matches()
-			if len(matches) > 0 {
-				m.selected = matches[min(m.active, len(matches)-1)].id
-				return m, tea.Quit
+			if len(rows) == 0 {
+				m.message = "No matching automations. Try another search."
+				return m, nil
 			}
-			m.message = "No matching automations. Try another search."
-			return m, nil
+			idx := min(m.active, len(rows)-1)
+			row := rows[idx]
+			if row.isGroup {
+				if row.expanded {
+					m = m.withExpanded(row.category, false)
+				} else {
+					m = m.withExpanded(row.category, true)
+					updated := m.treeRows()
+					if idx+1 < len(updated) && !updated[idx+1].isGroup {
+						m.active = idx + 1
+					}
+				}
+				return m, nil
+			}
+			m.selected = row.entry.id
+			return m, tea.Quit
 		}
 	}
 	previous := m.input.Value()
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	if m.dialog && m.input.Value() != previous {
-		m.active, m.message = 0, ""
+		m.message = ""
+		m.active = m.firstSelectable(m.treeRows())
 	}
 	return m, cmd
 }
@@ -299,6 +478,10 @@ func (m launcherModel) dialogView(width, height int) string {
 	chrome := lipgloss.NewStyle().Foreground(m.palette.Chrome())
 	strong := lipgloss.NewStyle().Foreground(m.palette.Foreground()).Bold(true)
 	accent := lipgloss.NewStyle().Foreground(m.palette.Accent()).Bold(true)
+	selectedStyle := lipgloss.NewStyle().
+		Background(m.palette.Accent()).
+		Foreground(m.palette.OnAccent()).
+		Bold(true)
 	innerWidth := max(10, m.dialogWidth()-4)
 	m.input.Width = max(8, innerWidth-4)
 
@@ -313,50 +496,77 @@ func (m launcherModel) dialogView(width, height int) string {
 	content.WriteString(m.input.View())
 	content.WriteString("\n\n")
 
-	matches := m.matches()
-	if len(matches) == 0 {
+	rows := m.treeRows()
+	searching := m.searchQuery() != ""
+	if len(rows) == 0 {
 		content.WriteString(chrome.Render("No matching automations."))
 	} else {
 		idWidth := 0
-		for _, entry := range matches {
-			idWidth = max(idWidth, ansi.StringWidth("/"+SafeText(entry.id)))
+		for _, row := range rows {
+			if !row.isGroup {
+				idWidth = max(idWidth, ansi.StringWidth("/"+SafeText(row.entry.id)))
+			}
 		}
-		idWidth = min(idWidth, 18)
-		limit := max(1, min(9, height-8))
-		start := max(0, m.active-limit+1)
-		end := min(len(matches), start+limit)
+		idWidth = min(idWidth, 16)
+		limit := max(1, min(11, height-8))
+		active := min(m.active, len(rows)-1)
+		start := max(0, active-limit+1)
+		if start > 0 && !rows[start].isGroup && start-1 >= 0 && rows[start-1].isGroup && active-start+1 < limit {
+			start--
+		}
+		end := min(len(rows), start+limit)
 		for index := start; index < end; index++ {
-			entry := matches[index]
+			row := rows[index]
+			focused := index == active && m.isSelectable(rows, index)
 			prefix := "  "
-			if index == m.active {
+			if focused {
 				prefix = "❯ "
 			}
-			name := ansi.Truncate("/"+SafeText(entry.id), idWidth, "…")
-			plain := prefix + fmt.Sprintf("%-*s", idWidth, name) + "  " + SafeText(entry.title)
-			if innerWidth >= 56 {
-				plain += "  " + SafeText(entry.description)
-			}
-			plain = ansi.Truncate(plain, innerWidth, "…")
-			if index == m.active {
-				content.WriteString(
-					lipgloss.NewStyle().Width(innerWidth).
-						Background(m.palette.Accent()).
-						Foreground(m.palette.OnAccent()).
-						Bold(true).
-						Render(plain),
-				)
-			} else {
-				line := prefix + chrome.Render(fmt.Sprintf("%-*s", idWidth, name)) +
-					"  " + strong.Render(SafeText(entry.title))
-				if innerWidth >= 56 {
-					line += "  " + chrome.Render(SafeText(entry.description))
+			if row.isGroup {
+				marker := "▸"
+				if row.expanded {
+					marker = "▾"
 				}
-				content.WriteString(ansi.Truncate(line, innerWidth, "…"))
+				label := fmt.Sprintf("%s %s (%d)", marker, SafeText(row.category), row.count)
+				if focused {
+					plain := prefix + label
+					if !row.expanded && row.description != "" && innerWidth >= 46 {
+						plain += "  " + SafeText(row.description)
+					}
+					content.WriteString(selectedStyle.Width(innerWidth).Render(ansi.Truncate(plain, innerWidth, "…")))
+				} else {
+					line := prefix + accent.Render(marker) + " " + strong.Render(SafeText(row.category)) +
+						" " + chrome.Render(fmt.Sprintf("(%d)", row.count))
+					if !row.expanded && row.description != "" && innerWidth >= 46 {
+						line += "  " + chrome.Render(SafeText(row.description))
+					}
+					content.WriteString(ansi.Truncate(line, innerWidth, "…"))
+				}
+			} else {
+				branch := "├─ "
+				if row.last {
+					branch = "└─ "
+				}
+				name := ansi.Truncate("/"+SafeText(row.entry.id), idWidth, "…")
+				if focused {
+					plain := prefix + "  " + branch + fmt.Sprintf("%-*s", idWidth, name) + "  " + SafeText(row.entry.title)
+					if innerWidth >= 60 {
+						plain += "  " + SafeText(row.entry.description)
+					}
+					content.WriteString(selectedStyle.Width(innerWidth).Render(ansi.Truncate(plain, innerWidth, "…")))
+				} else {
+					line := prefix + "  " + chrome.Render(branch+fmt.Sprintf("%-*s", idWidth, name)) +
+						"  " + strong.Render(SafeText(row.entry.title))
+					if innerWidth >= 60 {
+						line += "  " + chrome.Render(SafeText(row.entry.description))
+					}
+					content.WriteString(ansi.Truncate(line, innerWidth, "…"))
+				}
 			}
 			content.WriteString("\n")
 		}
-		if len(matches) > limit {
-			content.WriteString(chrome.Render(fmt.Sprintf("%d of %d automations", m.active+1, len(matches))))
+		if len(rows) > limit {
+			content.WriteString(chrome.Render(fmt.Sprintf("%d of %d items", active+1, len(rows))))
 			content.WriteString("\n")
 		}
 	}
@@ -365,9 +575,16 @@ func (m launcherModel) dialogView(width, height int) string {
 		content.WriteString(chrome.Render(m.message))
 	}
 	content.WriteString("\n")
-	dialogHelp := "↑/↓ choose  ·  enter open  ·  esc close"
-	if innerWidth < 44 {
-		dialogHelp = "↑/↓  ·  enter  ·  esc"
+	dialogHelp := "↑/↓ move  ·  →/enter expand  ·  ← collapse  ·  esc close"
+	if searching {
+		dialogHelp = "↑/↓ choose  ·  enter open  ·  esc close"
+	}
+	if innerWidth < 56 {
+		if searching {
+			dialogHelp = "↑/↓  ·  enter  ·  esc"
+		} else {
+			dialogHelp = "↑/↓ · →/← · enter · esc"
+		}
 	}
 	content.WriteString(lipgloss.NewStyle().Width(innerWidth).Align(lipgloss.Center).Render(chrome.Render(dialogHelp)))
 

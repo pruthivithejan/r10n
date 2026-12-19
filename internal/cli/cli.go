@@ -181,9 +181,7 @@ flagsParsed:
 			_, err = fmt.Fprintf(stdout, "%s\n", catalog.Raw)
 			return err
 		}
-		for _, task := range catalog.Automations {
-			fmt.Fprintf(stdout, "%-16s %s — %s\n", tui.SafeText(task.ID), tui.SafeText(task.Title), tui.SafeText(task.Description))
-		}
+		printGroupedCatalog(stdout, catalog)
 		return nil
 	}
 	if len(args) > 0 && args[0] != "tui" {
@@ -193,7 +191,38 @@ flagsParsed:
 		}
 		return tui.RunTask(ctx, engine, task)
 	}
-	return tui.Picker(ctx, engine, catalog, tui.LauncherCommand{ID: "sms", Title: "Router SMS", Description: "Read and send messages", Run: func(ctx context.Context) error { return runSMS(ctx, nil) }})
+	return tui.Picker(ctx, engine, catalog, tui.LauncherCommand{
+		ID:          "sms",
+		Title:       "Router SMS",
+		Description: "Read and send messages",
+		Category:    "Network",
+		Roles:       []string{"network", "router", "communication"},
+		Run:         func(ctx context.Context) error { return runSMS(ctx, nil) },
+	})
+}
+
+func printGroupedCatalog(out io.Writer, catalog backend.Catalog) {
+	order := []string{}
+	grouped := map[string][]backend.Automation{}
+	for _, task := range catalog.Automations {
+		cat := strings.TrimSpace(task.Category)
+		if cat == "" {
+			cat = "Utilities"
+		}
+		if _, exists := grouped[cat]; !exists {
+			order = append(order, cat)
+		}
+		grouped[cat] = append(grouped[cat], task)
+	}
+	for index, cat := range order {
+		if index > 0 {
+			fmt.Fprintln(out)
+		}
+		fmt.Fprintln(out, tui.SafeText(cat))
+		for _, task := range grouped[cat] {
+			fmt.Fprintf(out, "  %-16s %s — %s\n", tui.SafeText(task.ID), tui.SafeText(task.Title), tui.SafeText(task.Description))
+		}
+	}
 }
 
 func findTask(c backend.Catalog, id string) (backend.Automation, error) {

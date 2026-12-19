@@ -333,6 +333,45 @@ func (f *formInputs) promptAccessibleInput(w io.Writer, r *bufio.Reader, name st
 	}
 }
 
+func pickAccessibleEntry(ctx context.Context, entries []launcherEntry) (string, error) {
+	groups := groupEntries(entries)
+	for {
+		var chosenGroup string
+		groupOptions := make([]huh.Option[string], 0, len(groups))
+		for _, group := range groups {
+			label := fmt.Sprintf("%s (%d)", group.name, len(group.entries))
+			if group.description != "" {
+				label += " — " + group.description
+			}
+			groupOptions = append(groupOptions, huh.NewOption(SafeText(label), group.name))
+		}
+		if err := runForm(ctx, huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Title("r10n · Routine automation").
+			Description("Choose a role.").Options(groupOptions...).Value(&chosenGroup)))); err != nil {
+			return "", err
+		}
+		var groupEntries []launcherEntry
+		for _, group := range groups {
+			if group.name == chosenGroup {
+				groupEntries = group.entries
+				break
+			}
+		}
+		options := make([]huh.Option[string], 0, len(groupEntries)+1)
+		for _, entry := range groupEntries {
+			options = append(options, huh.NewOption(SafeText(entry.id+" · "+entry.title+" — "+entry.description), entry.id))
+		}
+		options = append(options, huh.NewOption("Back to roles", "__back__"))
+		var selected string
+		if err := runForm(ctx, huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Title(SafeText(chosenGroup)).
+			Description("Choose an automation.").Options(options...).Value(&selected)))); err != nil {
+			return "", err
+		}
+		if selected != "__back__" {
+			return selected, nil
+		}
+	}
+}
+
 func Picker(ctx context.Context, engine backend.Backend, catalog backend.Catalog, commands ...LauncherCommand) error {
 	if !Interactive() {
 		return &backend.RunError{Code: 2, Message: "native forms require a terminal"}
@@ -343,21 +382,29 @@ func Picker(ctx context.Context, engine backend.Backend, catalog backend.Catalog
 	}
 	entries := make([]launcherEntry, 0, len(catalog.Automations)+len(commands))
 	for _, task := range catalog.Automations {
-		entries = append(entries, launcherEntry{id: task.ID, title: task.Title, description: task.Description})
+		entries = append(entries, launcherEntry{
+			id:          task.ID,
+			title:       task.Title,
+			description: task.Description,
+			category:    task.Category,
+			roles:       task.Roles,
+		})
 	}
 	for _, command := range commands {
-		entries = append(entries, launcherEntry{id: command.ID, title: command.Title, description: command.Description})
+		entries = append(entries, launcherEntry{
+			id:          command.ID,
+			title:       command.Title,
+			description: command.Description,
+			category:    command.Category,
+			roles:       command.Roles,
+		})
 	}
 	for {
 		prefs := DisplayPreferences(ctx)
 		var selected string
 		if prefs.Accessible {
-			options := make([]huh.Option[string], 0, len(entries))
-			for _, entry := range entries {
-				options = append(options, huh.NewOption(SafeText(entry.id+" · "+entry.title+" — "+entry.description), entry.id))
-			}
-			if err := runForm(ctx, huh.NewForm(huh.NewGroup(huh.NewSelect[string]().Title("r10n · Routine automation").
-				Description("Choose a command.").Options(options...).Value(&selected)))); err != nil {
+			selected, err = pickAccessibleEntry(ctx, entries)
+			if err != nil {
 				return err
 			}
 		} else {

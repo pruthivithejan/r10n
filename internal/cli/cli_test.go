@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/pruthivithejan/r10n/internal/backend"
 )
 
 func TestParseRun(t *testing.T) {
@@ -72,5 +75,24 @@ func TestDisplayFlagsDoNotChangeProcessEnvironment(t *testing.T) {
 	}
 	if os.Getenv("R10N_ACCESSIBLE") != "0" || os.Getenv("R10N_NO_MOTION") != "0" {
 		t.Fatal("one invocation changed process-wide display overrides")
+	}
+}
+
+func TestPrintGroupedCatalogGroupsByRole(t *testing.T) {
+	var out strings.Builder
+	printGroupedCatalog(&out, backend.Catalog{
+		Automations: []backend.Automation{
+			{ID: "images", Title: "Optimize images", Description: "WebP", Category: "Design"},
+			{ID: "email", Title: "Send email", Description: "SMTP", Category: "Network"},
+			{ID: "colors", Title: "Convert colors", Description: "OKLCH", Category: "Design"},
+		},
+	})
+	got := out.String()
+	designPos := strings.Index(got, "Design\n")
+	imagesPos := strings.Index(got, "  images")
+	colorsPos := strings.Index(got, "  colors")
+	networkPos := strings.Index(got, "\nNetwork\n")
+	if designPos < 0 || imagesPos < designPos || colorsPos < imagesPos || networkPos < colorsPos {
+		t.Fatalf("unexpected grouped catalog output:\n%s", got)
 	}
 }
