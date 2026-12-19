@@ -38,14 +38,14 @@ func TestParseScalarFields(t *testing.T) {
 		{"unknown-type", backend.Field{Type: "array"}, "value", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := parseField(test.field, test.text, true)
+			_, err := ParseField(test.field, test.text, true)
 			if (err == nil) != test.valid {
 				t.Fatalf("valid=%v, error=%v", test.valid, err)
 			}
 		})
 	}
 	field := backend.Field{AnyOf: []backend.Field{{Type: "string"}, {Type: "null"}}}
-	if value, err := parseField(field, "", false); value != nil || err != nil {
+	if value, err := ParseField(field, "", false); value != nil || err != nil {
 		t.Fatalf("optional blank should map to null, got %v %v", value, err)
 	}
 }

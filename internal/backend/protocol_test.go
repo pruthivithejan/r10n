@@ -58,6 +58,15 @@ func TestBackendHelperProcess(t *testing.T) {
 			time.Sleep(300 * time.Millisecond)
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"type": "completed", "automation": "contacts", "success": true, "result": payload})
+	case "call-json":
+		var input map[string]string
+		if err := json.NewDecoder(os.Stdin).Decode(&input); err != nil {
+			os.Exit(2)
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"echo": input["ping"]})
+	case "call-json-error":
+		fmt.Fprintln(os.Stderr, "backend diagnostic")
+		os.Exit(1)
 	default:
 		os.Exit(3)
 	}
@@ -211,5 +220,20 @@ func TestBoundedDiagnostics(t *testing.T) {
 	data := make([]byte, 128*1024)
 	if n, err := buffer.Write(data); n != len(data) || err != nil || buffer.Len() != 64*1024 {
 		t.Fatal("stderr should be drained with bounded diagnostic retention")
+	}
+}
+
+func TestCallJSON(t *testing.T) {
+	var result struct {
+		Echo string `json:"echo"`
+	}
+	if err := helperBackend(t, "call-json").CallJSON(context.Background(), map[string]string{"ping": "pong"}, &result, "echo"); err != nil {
+		t.Fatal(err)
+	}
+	if result.Echo != "pong" {
+		t.Fatalf("CallJSON decoded %q, want pong", result.Echo)
+	}
+	if err := helperBackend(t, "call-json-error").CallJSON(context.Background(), nil, &result, "fail"); err == nil || err.Error() != "backend diagnostic" {
+		t.Fatalf("CallJSON error = %v, want backend diagnostic", err)
 	}
 }

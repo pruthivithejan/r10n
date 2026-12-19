@@ -1,9 +1,7 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -81,32 +79,22 @@ func configurePDF(ctx context.Context, args []string) error {
 			return usage(fmt.Errorf("recipient file not found: %s", recipients))
 		}
 	}
-	inspectionJSON, err := runBackendJSON(ctx, []string{"pdf-inspect", "--template", template}, nil)
+	engine, err := backend.Resolve()
 	if err != nil {
 		return err
 	}
+	inspectArgs := []string{"pdf-inspect", "--template", template}
+	if recipients != "" {
+		inspectArgs = append(inspectArgs, "--recipients", recipients)
+	}
 	var inspection pdfInspection
-	if err := json.Unmarshal(inspectionJSON, &inspection); err != nil {
-		return fmt.Errorf("invalid PDF inspection response: %w", err)
+	if err := engine.CallJSON(ctx, nil, &inspection, inspectArgs...); err != nil {
+		return fmt.Errorf("inspect PDF template: %s", tui.SafeText(err.Error()))
 	}
 	if inspection.PageWidth <= 0 || inspection.PageHeight <= 0 {
 		return fmt.Errorf("PDF template has invalid page dimensions")
 	}
 	fields := inspection.Fields
-	if recipients != "" {
-		inspectionJSON, err = runBackendJSON(
-			ctx,
-			[]string{"pdf-inspect", "--template", template, "--recipients", recipients},
-			nil,
-		)
-		if err != nil {
-			return err
-		}
-		if err := json.Unmarshal(inspectionJSON, &inspection); err != nil {
-			return fmt.Errorf("invalid recipient inspection response: %w", err)
-		}
-		fields = inspection.Fields
-	}
 	if len(fields) == 0 {
 		var fieldList string
 		form := huh.NewForm(huh.NewGroup(
@@ -294,49 +282,17 @@ func showPDFPreview(ctx context.Context, inspection pdfInspection, profile setti
 	if err != nil {
 		return err
 	}
-	payload, err := json.Marshal(map[string]any{
-		"template_pdf": profile.TemplatePDF,
-		"profile":      profile,
-		"sample":       inspection.Sample,
-	})
-	if err != nil {
-		return err
-	}
-	command := engine.Command(ctx, "pdf-preview")
-	command.Stdin = bytes.NewReader(payload)
-	var output, diagnostic bytes.Buffer
-	command.Stdout, command.Stderr = &output, &diagnostic
-	if err := command.Run(); err != nil {
-		return fmt.Errorf("%s: %w", tui.SafeText(diagnostic.String()), err)
-	}
 	var preview struct {
 		ASCII string `json:"ascii_preview"`
 	}
-	if err := json.Unmarshal(output.Bytes(), &preview); err != nil {
-		return err
+	if err := engine.CallJSON(ctx, map[string]any{
+		"template_pdf": profile.TemplatePDF,
+		"profile":      profile,
+		"sample":       inspection.Sample,
+	}, &preview, "pdf-preview"); err != nil {
+		return fmt.Errorf("%s", tui.SafeText(err.Error()))
 	}
 	fmt.Fprintln(stderr, "Sample PDF terminal preview:")
 	fmt.Fprintln(stderr, tui.SafeText(preview.ASCII))
 	return nil
-}
-
-func runBackendJSON(ctx context.Context, args []string, input []byte) ([]byte, error) {
-	engine, err := backend.Resolve()
-	if err != nil {
-		return nil, err
-	}
-	command := engine.Command(ctx, args...)
-	if input != nil {
-		command.Stdin = bytes.NewReader(input)
-	}
-	var diagnostic bytes.Buffer
-	command.Stderr = &diagnostic
-	result, err := command.Output()
-	if err != nil {
-		if message := strings.TrimSpace(diagnostic.String()); message != "" {
-			return nil, fmt.Errorf("%s: %w", tui.SafeText(message), err)
-		}
-		return nil, err
-	}
-	return result, nil
 }

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -50,8 +49,4 @@ func status(args []string) error {
 		fmt.Fprintf(stdout, "Default output directory: %s\n", tui.SafeText(document.OutputDirectory))
 	}
 	return nil
-}
-
-func configure(ctx context.Context, args []string) error {
-	return configurePDF(ctx, args)
 }

@@ -23,9 +23,9 @@ type fieldValue struct {
 	flag bool
 }
 
-// parseField provides immediate scalar feedback. Python remains the final
-// validation authority and applies any model-level or future constraints.
-func parseField(field backend.Field, text string, required bool) (any, error) {
+// ParseField shares schema-driven scalar validation between forms and flags.
+// Python remains the final validation authority for model-level constraints.
+func ParseField(field backend.Field, text string, required bool) (any, error) {
 	field, nullable := field.Scalar()
 	if text == "" && nullable {
 		return nil, nil
@@ -151,7 +151,7 @@ func inputForm(task backend.Automation) (*huh.Form, *formInputs, error) {
 		}
 		fields = append(fields, huh.NewInput().Key(name).Title(title).
 			Description(description).Value(&value.text).Validate(func(text string) error {
-			_, err := parseField(schema, text, required[name])
+			_, err := ParseField(schema, text, required[name])
 			return err
 		}))
 	}
@@ -197,7 +197,7 @@ func (f *formInputs) value(name string) (any, error) {
 			return nil, err
 		}
 	}
-	return parseField(schema, value.text, f.required[name])
+	return ParseField(schema, value.text, f.required[name])
 }
 
 func (f *formInputs) collect() (map[string]any, error) {

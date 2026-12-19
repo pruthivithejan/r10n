@@ -1,4 +1,4 @@
-package cli
+package upgrade
 
 import (
 	"archive/tar"
@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pruthivithejan/r10n"
+	"github.com/pruthivithejan/r10n/internal/tui"
 )
 
 // The offline native double dispatches to its sidecar, writes real VCF output,
@@ -216,14 +217,13 @@ func TestUpgradeCleanValidationEnvironment(t *testing.T) {
 }
 
 func TestUpgradeConfirmationAndHelp(t *testing.T) {
-	old := stdin
 	input, err := os.Open(os.DevNull)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer input.Close()
-	stdin = input
-	defer func() { stdin = old }()
+	tui.SetIO(input, stdout, stderr)
+	t.Cleanup(func() { tui.SetIO(os.Stdin, os.Stdout, os.Stderr) })
 	if err := confirmUpgrade(context.Background(), false); err == nil || !strings.Contains(err.Error(), "--yes") {
 		t.Fatalf("headless upgrade allowed: %v", err)
 	}
@@ -231,7 +231,7 @@ func TestUpgradeConfirmationAndHelp(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, help := range []string{"--help", "-h"} {
-		if err := upgrade(context.Background(), []string{help}); err != nil {
+		if err := Run(context.Background(), []string{help}); err != nil {
 			t.Fatal(err)
 		}
 	}

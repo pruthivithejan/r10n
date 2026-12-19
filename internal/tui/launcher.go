@@ -234,21 +234,8 @@ func (m launcherModel) header(width int) string {
 		return lipgloss.NewStyle().Padding(0, 1).Render(name + " " + version)
 	}
 	rows := []string{name + " " + hatch(m.palette, gap, 0) + " " + version}
-
-	banner := strings.Split(m.palette.Banner(false), "\n")
-	logoWidth := 0
-	for _, line := range banner {
-		logoWidth = max(logoWidth, ansi.StringWidth(line))
-	}
-	if m.height >= 14 && contentWidth >= logoWidth {
-		sideWidth := 6
-		rightWidth := contentWidth - sideWidth*2 - logoWidth - 2
-		if rightWidth >= 1 {
-			for index, line := range banner {
-				logo := lipgloss.PlaceHorizontal(logoWidth, lipgloss.Center, line)
-				rows = append(rows, hatch(m.palette, sideWidth, index)+" "+logo+" "+hatch(m.palette, rightWidth, index))
-			}
-		}
+	if m.height >= 14 {
+		rows = append(rows, brandLogoRows(m.palette, contentWidth)...)
 	}
 	location := ansi.Truncate(currentLocation(), max(1, contentWidth-8), "…")
 	fill := max(1, contentWidth-lipgloss.Width(location)-1)

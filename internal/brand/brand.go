@@ -50,34 +50,10 @@ func (p Palette) Foreground() lipgloss.Color { return p.themeColor(DarkBackgroun
 func (p Palette) Muted() lipgloss.Color { return p.themeColor(LightAccent, Secondary) }
 
 // Panel returns a neutral surface for unselected buttons and controls.
-func (p Palette) Panel() lipgloss.Color {
-	switch p {
-	case "dark":
-		return lipgloss.Color("#252C3A")
-	case "light":
-		return lipgloss.Color("#E4E8EE")
-	default:
-		if lipgloss.HasDarkBackground() {
-			return lipgloss.Color("#252C3A")
-		}
-		return lipgloss.Color("#E4E8EE")
-	}
-}
+func (p Palette) Panel() lipgloss.Color { return p.themeColor("#E4E8EE", "#252C3A") }
 
 // Chrome returns a low-emphasis gray for instructions, metadata, and decoration.
-func (p Palette) Chrome() lipgloss.Color {
-	switch p {
-	case "dark":
-		return lipgloss.Color("#8B96A5")
-	case "light":
-		return lipgloss.Color("#5C6673")
-	default:
-		if lipgloss.HasDarkBackground() {
-			return lipgloss.Color("#8B96A5")
-		}
-		return lipgloss.Color("#5C6673")
-	}
-}
+func (p Palette) Chrome() lipgloss.Color { return p.themeColor("#5C6673", "#8B96A5") }
 
 // Surface returns the inactive control background for the palette.
 func (p Palette) Surface() lipgloss.Color { return p.themeColor(LightForeground, DarkBackground) }

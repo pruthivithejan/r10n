@@ -1,4 +1,5 @@
-package cli
+// Package upgrade handles checksum-verified release downloads and atomic bundle swaps.
+package upgrade
 
 import (
 	"bytes"
@@ -6,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -29,10 +31,24 @@ import (
 	"golang.org/x/term"
 )
 
-var releasesAPI = "https://api.github.com/repos/pruthivithejan/r10n/releases"
-var upgradeHTTP = &http.Client{Timeout: 60 * time.Second}
-var upgradeDownloadHTTP = newStreamingDownloadClient()
-var executablePath = os.Executable
+var (
+	stdout              io.Writer = os.Stdout
+	stderr              io.Writer = os.Stderr
+	releasesAPI                   = "https://api.github.com/repos/pruthivithejan/r10n/releases"
+	upgradeHTTP                   = &http.Client{Timeout: 60 * time.Second}
+	upgradeDownloadHTTP           = newStreamingDownloadClient()
+	executablePath                = os.Executable
+)
+
+// SetIO connects upgrade output and progress streams to the caller's writers.
+func SetIO(out, diagnostics io.Writer) { stdout, stderr = out, diagnostics }
+
+func usage(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return &backend.RunError{Code: 2, Message: err.Error()}
+}
 
 const downloadIdleTimeout = 2 * time.Minute
 
@@ -372,7 +388,8 @@ func verifyChecksum(archive, sums, name string) error {
 	return nil
 }
 
-func upgrade(ctx context.Context, args []string) error {
+// Run executes the standalone bundle upgrade command.
+func Run(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var target string

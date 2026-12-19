@@ -1,4 +1,4 @@
-package cli
+package upgrade
 
 import (
 	"context"
@@ -105,7 +105,7 @@ func runNativeUpgradeWorkflow(t *testing.T, archive []byte, version string) {
 	defer server.Close()
 	releasesAPI, upgradeHTTP, upgradeDownloadHTTP = server.URL, server.Client(), server.Client()
 	for range 2 {
-		if err := upgrade(context.Background(), []string{"--version", version, "--yes"}); err != nil {
+		if err := Run(context.Background(), []string{"--version", version, "--yes"}); err != nil {
 			t.Fatal(err)
 		}
 		if target, err := os.Readlink(command); err != nil || target != ".r10n/r10n" {

@@ -1,9 +1,7 @@
 package cli
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -32,26 +30,11 @@ func smsRequest(ctx context.Context, request map[string]any) (smsResponse, error
 	if err != nil {
 		return result, err
 	}
-	raw, err := json.Marshal(request)
-	if err != nil {
-		return result, err
-	}
-	command := engine.Command(ctx, "router-sms")
-	command.Stdin = bytes.NewReader(raw)
-	var output, diagnostic bytes.Buffer
-	command.Stdout, command.Stderr = &output, &diagnostic
-	if err = command.Run(); err != nil {
+	if err := engine.CallJSON(ctx, request, &result, "router-sms"); err != nil {
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
-		message := strings.TrimSpace(diagnostic.String())
-		if message == "" {
-			message = err.Error()
-		}
-		return result, fmt.Errorf("router SMS: %s", tui.SafeText(message))
-	}
-	if err := json.Unmarshal(output.Bytes(), &result); err != nil {
-		return result, fmt.Errorf("router SMS returned an invalid response")
+		return result, fmt.Errorf("router SMS: %s", tui.SafeText(err.Error()))
 	}
 	return result, nil
 }

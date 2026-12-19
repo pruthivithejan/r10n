@@ -15,6 +15,7 @@ import (
 	"github.com/pruthivithejan/r10n"
 	"github.com/pruthivithejan/r10n/internal/backend"
 	"github.com/pruthivithejan/r10n/internal/tui"
+	"github.com/pruthivithejan/r10n/internal/upgrade"
 )
 
 var stdin = os.Stdin
@@ -50,6 +51,7 @@ func usage(err error) error {
 
 func Run(ctx context.Context, args []string) error {
 	tui.SetIO(stdin, stdout, stderr)
+	upgrade.SetIO(stdout, stderr)
 	accessible, reducedMotion := false, false
 	for len(args) > 0 {
 		switch args[0] {
@@ -113,9 +115,9 @@ flagsParsed:
 		case "status":
 			return status(args[1:])
 		case "configure":
-			return configure(ctx, args[1:])
+			return configurePDF(ctx, args[1:])
 		case "upgrade":
-			return upgrade(ctx, args[1:])
+			return upgrade.Run(ctx, args[1:])
 		case "list":
 			if len(args) > 2 || (len(args) == 2 && args[1] != "--json") {
 				return usage(fmt.Errorf("usage: r10n list [--json]"))

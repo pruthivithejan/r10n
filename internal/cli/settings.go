@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -273,26 +272,11 @@ func callCredentialBackend(ctx context.Context, operation, profile, secret strin
 	if err != nil {
 		return err
 	}
-	request, err := json.Marshal(map[string]string{"profile": profile, "secret": secret})
-	if err != nil {
-		return err
-	}
-	command := engine.Command(ctx, operation)
-	command.Stdin = bytes.NewReader(request)
-	var output, diagnostic bytes.Buffer
-	command.Stdout, command.Stderr = &output, &diagnostic
-	if err := command.Run(); err != nil {
-		message := strings.TrimSpace(diagnostic.String())
-		if message == "" {
-			message = err.Error()
-		}
-		return fmt.Errorf("secure credential store: %s", tui.SafeText(message))
-	}
 	var result struct {
 		Saved bool `json:"saved"`
 	}
-	if err := json.Unmarshal(output.Bytes(), &result); err != nil {
-		return fmt.Errorf("secure credential service returned an invalid response")
+	if err := engine.CallJSON(ctx, map[string]string{"profile": profile, "secret": secret}, &result, operation); err != nil {
+		return fmt.Errorf("secure credential store: %s", tui.SafeText(err.Error()))
 	}
 	if !result.Saved {
 		return fmt.Errorf("secure credential service did not confirm the operation")

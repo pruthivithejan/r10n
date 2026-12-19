@@ -1,4 +1,4 @@
-package cli
+package upgrade
 
 import (
 	"archive/tar"
@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pruthivithejan/r10n/internal/tui"
 )
 
 type archiveEntry struct {
@@ -360,32 +362,31 @@ func TestUpgradeMetadataCheckAndInstall(t *testing.T) {
 	releasesAPI = server.URL + "/releases"
 	upgradeHTTP = server.Client()
 	upgradeDownloadHTTP = server.Client()
-	if err := upgrade(context.Background(), []string{"--check", "--version", "99.0.0"}); err != nil {
+	if err := Run(context.Background(), []string{"--check", "--version", "99.0.0"}); err != nil {
 		t.Fatal(err)
 	}
 	if downloads != 0 {
 		t.Fatal("check downloaded assets")
 	}
 	t.Setenv("R10N_MANAGED", "python")
-	if err := upgrade(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "managed") {
+	if err := Run(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "managed") {
 		t.Fatal(err)
 	}
 	t.Setenv("R10N_MANAGED", "")
-	oldInput := stdin
 	input, err := os.Open(os.DevNull)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer input.Close()
-	stdin = input
-	defer func() { stdin = oldInput }()
-	if err := upgrade(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "--yes") {
+	tui.SetIO(input, stdout, stderr)
+	t.Cleanup(func() { tui.SetIO(os.Stdin, os.Stdout, os.Stderr) })
+	if err := Run(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "--yes") {
 		t.Fatalf("headless upgrade allowed: %v", err)
 	}
 	if downloads != 0 {
 		t.Fatal("unconfirmed upgrade downloaded assets")
 	}
-	if err := upgrade(context.Background(), []string{"-y"}); err != nil {
+	if err := Run(context.Background(), []string{"-y"}); err != nil {
 		t.Fatal(err)
 	}
 	result, _ := os.ReadFile(native)
@@ -405,7 +406,7 @@ func TestUpgradeSourceAndCancellationGuards(t *testing.T) {
 	releasesAPI = server.URL
 	upgradeHTTP = server.Client()
 	t.Setenv("R10N_SOURCE", "1")
-	if err := upgrade(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "source") {
+	if err := Run(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "source") {
 		t.Fatal(err)
 	}
 	if requests != 0 {

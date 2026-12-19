@@ -91,10 +91,6 @@ func formatValue(value any) string {
 	}
 }
 
-// ParseField shares schema-driven scalar validation between forms and flags.
-func ParseField(field backend.Field, text string, required bool) (any, error) {
-	return parseField(field, text, required)
-}
 func PrintEvent(out io.Writer, event backend.Event, jsonOutput bool) error {
 	return printEvent(out, event, jsonOutput)
 }
@@ -328,7 +324,7 @@ func (f *formInputs) promptAccessibleInput(w io.Writer, r *bufio.Reader, name st
 			}
 			text = field.Enum[index-1]
 		}
-		if _, err := parseField(schema, text, f.required[name]); err != nil {
+		if _, err := ParseField(schema, text, f.required[name]); err != nil {
 			fmt.Fprintln(w, err)
 			continue
 		}

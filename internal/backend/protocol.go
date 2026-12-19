@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 
 	"github.com/pruthivithejan/r10n"
 )
@@ -103,17 +104,40 @@ func (b Backend) LoadCatalog(ctx context.Context) (Catalog, error) {
 	return catalog, err
 }
 
+// CallJSON invokes a JSON-speaking backend command and decodes its stdout object.
+func (b Backend) CallJSON(ctx context.Context, input any, output any, args ...string) error {
+	command := b.Command(ctx, args...)
+	if input != nil {
+		raw, err := json.Marshal(input)
+		if err != nil {
+			return err
+		}
+		command.Stdin = bytes.NewReader(raw)
+	}
+	var stdout, diagnostic limitedBuffer
+	command.Stdout, command.Stderr = &stdout, &diagnostic
+	if err := command.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if message := strings.TrimSpace(diagnostic.String()); message != "" {
+			return errors.New(message)
+		}
+		return err
+	}
+	if output == nil {
+		return nil
+	}
+	return json.Unmarshal(stdout.Bytes(), output)
+}
+
 // ProfileIssue checks the selected profile without returning credentials or running a worker.
 func (b Backend) ProfileIssue(ctx context.Context, automation, profile string) (string, error) {
-	raw, err := b.Command(ctx, "profile-check", "--", automation, profile).Output()
-	if err != nil {
-		return "", fmt.Errorf("check system profile: %w", err)
-	}
 	var result struct {
 		Issue string `json:"issue"`
 	}
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return "", errors.New("invalid profile status from backend")
+	if err := b.CallJSON(ctx, nil, &result, "profile-check", "--", automation, profile); err != nil {
+		return "", fmt.Errorf("check system profile: %w", err)
 	}
 	return result.Issue, nil
 }
