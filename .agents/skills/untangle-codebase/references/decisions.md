@@ -92,3 +92,20 @@ policy, and rate limiting of both workflows.
   UI consumers now receive a resolved preference value.
 - Terminal streams are still process-wide; concurrent in-process CLI invocations
   would require a separate stream-injection redesign.
+
+## Organize automations by role and remove redundant boundaries — implemented
+
+- Automation modules sat flat in `src/r10n_backend/automations/` while
+  `router_sms.py` sat at package root and duplicated keyring checks from
+  `secrets.py`; `scripts/convert_css_colors_to_oklch.py` remained as a retired
+  stub; `registry.py` combined input schemas, execution adapters, and catalog
+  metadata in a single 927-line file.
+- Automations now live under `automations/{design,documents,network,utilities}/`,
+  `registry/` separates `inputs.py`, `adapters.py`, and `__init__.py` while
+  keeping automation imports lazy, and all automations share four canonical role
+  groups (`Design`, `Documents`, `Network`, `Utilities`) reflected in the TUI
+  tree picker, grouped `r10n list`, and documentation.
+- Go's upgrade/archive subsystem moved to `internal/upgrade/`, `Backend.CallJSON`
+  replaced four copies of subprocess JSON boilerplate across `internal/cli/`,
+  `configurePDF` inspects templates in a single backend call, and misnamed
+  `workspace.go` and pass-through wrappers were removed.

@@ -16,11 +16,14 @@ Open the searchable automation picker:
 r10n
 ```
 
-Use `/` to search, arrow keys to move, and Enter to select or advance through
-forms. For existing files and folders, the picker opens in the directory where
-you ran r10n. Each file input lists only its supported formats. Select a
-folder to browse it, press Left to go to its parent, or
-press `.` to toggle hidden entries. Use **Use this folder** to select the current
+Use `/` to open the role-grouped automation tree (**Design**, **Documents**,
+**Network**, **Utilities**). Press Right or Enter on a role to expand its
+automations, Left to collapse, or start typing to search by command, title,
+description, or role (matching roles expand automatically). Press Enter on an
+automation to open its form. For existing files and folders, the picker opens in
+the directory where you ran r10n. Each file input lists only its supported
+formats. Select a folder to browse it, press Left to go to its parent, or press
+`.` to toggle hidden entries. Use **Use this folder** to select the current
 folder, or **Skip this input** when the file is optional. Output fields accept
 new filenames and directories.
 
@@ -116,8 +119,10 @@ These commands are only for maintainers working from a source checkout:
 ./setup.sh build
 ```
 
-Go code lives in `internal/cli`, `internal/tui`, and `internal/backend`.
-Python code in `src/r10n_backend` defines the automation registry and worker.
+Go code lives in `internal/cli`, `internal/tui`, `internal/backend`,
+`internal/settings`, `internal/upgrade`, and `internal/brand`.
+Python code in `src/r10n_backend` defines the automation registry (`registry/`),
+worker, and role-grouped automations (`automations/{design,documents,network,utilities}/`).
 The standalone release packages the worker beside the Go frontend on Unix and
 embeds it in the Windows executable.
 

@@ -58,8 +58,8 @@ parameters and formats.
 ## Architecture and development
 
 Go packages: `cmd/r10n`, `internal/cli`, `internal/tui`, `internal/backend`,
-`internal/settings`, `internal/brand`. Python packages:
-`src/r10n_backend/{__main__.py,registry.py,worker.py,settings.py,secrets.py,automations/}`.
+`internal/settings`, `internal/upgrade`, `internal/brand`. Python packages:
+`src/r10n_backend/{__main__.py,registry/,worker.py,settings.py,secrets.py,automations/{design,documents,network,utilities}/}`.
 The native package launcher and standalone binary use the same backend contract.
 
 Developer-only checks from a source checkout:

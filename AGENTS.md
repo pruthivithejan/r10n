@@ -14,17 +14,22 @@ commands, Charm terminal UI, registry contract, and worker protocol.
 
 ```text
 cmd/r10n/                         Native executable entry point
-internal/cli/                     Commands, flags, settings and upgrades
-internal/tui/                     Charm picker, forms, review and progress
-internal/backend/                 Python process client and bundle discovery
+internal/cli/                     Commands, flags, settings and status
+internal/tui/                     Charm role-tree picker, forms, review and progress
+internal/backend/                 Python process client, JSON calls and bundle discovery
 internal/settings/                Per-user settings and profile schema
+internal/upgrade/                 Release downloads, archive extraction and bundle swaps
 internal/brand/                   Generated terminal identity
 src/r10n_backend/
   __main__.py                     Backend modes and package launcher
-  registry.py                     Automation metadata, Pydantic inputs, adapters
+  registry/                       Automation metadata, Pydantic inputs, lazy adapters
   worker.py                       Versioned JSON Lines execution protocol
   settings.py / secrets.py        Per-user preferences and OS credential store
-  automations/                    Python workflow implementations
+  automations/
+    design/                       Images, website images, logos, colors, video, Sinhala fonts
+    documents/                    PDF filling and Markdown-to-PDF
+    network/                      Personalized SMTP email and ZLT S10 router SMS
+    utilities/                    Contacts, batch file renaming and CSV validation
 scripts/                          Developer checks, packaging and version tooling
 tests/                            Python tests
 tests/go/                         Standalone Go integration/end-to-end tests

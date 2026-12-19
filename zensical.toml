@@ -19,19 +19,27 @@ nav = [
     ]},
     { "Automations" = [
         "automations/index.md",
-        "automations/contacts.md",
-        "automations/fill-pdfs.md",
-        "automations/images.md",
-        "automations/website-images.md",
-        "automations/logos.md",
-        "automations/email.md",
-        "automations/router-sms.md",
-        "automations/colors.md",
-        "automations/rename-files.md",
-        "automations/validate-csv.md",
-        "automations/markdown-to-pdf.md",
-        "automations/video.md",
-        "automations/sinhala-font.md",
+        { "Design" = [
+            "automations/images.md",
+            "automations/website-images.md",
+            "automations/logos.md",
+            "automations/colors.md",
+            "automations/video.md",
+            "automations/sinhala-font.md",
+        ]},
+        { "Documents" = [
+            "automations/fill-pdfs.md",
+            "automations/markdown-to-pdf.md",
+        ]},
+        { "Network" = [
+            "automations/email.md",
+            "automations/router-sms.md",
+        ]},
+        { "Utilities" = [
+            "automations/contacts.md",
+            "automations/rename-files.md",
+            "automations/validate-csv.md",
+        ]},
     ]},
 ]
 extra_css = ["stylesheets/extra.css"]

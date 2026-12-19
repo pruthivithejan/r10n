@@ -39,8 +39,8 @@ Do not hand-edit generated files. Regenerate after changing the source:
 
 | Source of truth | Generator | Output |
 | --- | --- | --- |
-| `src/r10n_backend/registry.py` | `scripts/generate_flag_schema.py` | `internal/cli/flag_schema_generated.go` |
-| `src/r10n_backend/registry.py` | `scripts/render_home_automations.py` | `overrides/partials/home-automations.html` |
+| `src/r10n_backend/registry/` | `scripts/generate_flag_schema.py` | `internal/cli/flag_schema_generated.go` |
+| `src/r10n_backend/registry/` | `scripts/render_home_automations.py` | `overrides/partials/home-automations.html` |
 | `assets/brand/r10n-wordmark.txt` + `assets/brand/tokens.json` | `scripts/generate_brand_assets.py` | `internal/brand/logo.txt`, brand SVGs, docs SVGs, installer banner |
 
 `scripts/check.py` runs each generator with `--check`; CI fails on drift.
