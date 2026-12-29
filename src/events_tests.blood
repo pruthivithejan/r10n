@@ -1,0 +1,72 @@
+namespace r10n.events
+
+test "safe_text strips ansi csi osc and control bytes" {
+    let raw = "\x1b[31mRed\x1b[0m\tOK\x07!\nNext\x1b]0;title\x07line\x7f"
+    let clean = safe_text(raw)
+    assert clean == "Red\tOK!\nNextline"
+}
+
+test "redact_email_text hides email addresses" {
+    let msg = "Failed to send to alice.smith+test@example.com and bob@sub.domain.org."
+    let redacted = redact_email_text(msg)
+    assert redacted == "Failed to send to [redacted email] and [redacted email]."
+    assert !redacted.contains("example.com")
+    assert redact_email_text("no emails here") == "no emails here"
+}
+
+test "is_sensitive_key matches credential markers" {
+    assert is_sensitive_key("password")
+    assert is_sensitive_key("SMTP_PASSWORD")
+    assert is_sensitive_key("client_secret")
+    assert is_sensitive_key("auth_token")
+    assert is_sensitive_key("api_key")
+    assert is_sensitive_key("Authorization")
+    assert is_sensitive_key("user_credential")
+    assert !is_sensitive_key("username")
+    assert !is_sensitive_key("email")
+}
+
+test "event_to_json encodes protocol v2 events" {
+    let hello = event_to_json(.Hello { protocol: 2 })
+    assert hello == "{\"type\":\"hello\",\"protocol\":2}"
+
+    let started = event_to_json(.Started {
+        protocol: 2,
+        automation: "images",
+        input_fields: ["input_directory", "quality"],
+    })
+    assert started == "{\"type\":\"started\",\"protocol\":2,\"automation\":\"images\",\"input_fields\":[\"input_directory\",\"quality\"]}"
+
+    let log_ev = event_to_json(.Log {
+        level: "info",
+        message: "Sent to user@example.com",
+    })
+    assert log_ev == "{\"type\":\"log\",\"level\":\"info\",\"message\":\"Sent to [redacted email]\"}"
+
+    let comp = event_to_json(.Completed {
+        automation: "contacts",
+        success: true,
+        status: "succeeded",
+        summary_json: "{\"count\":3}",
+    })
+    assert comp == "{\"type\":\"completed\",\"automation\":\"contacts\",\"success\":true,\"status\":\"succeeded\",\"result\":{\"count\":3}}"
+}
+
+test "event sink layers emit to capture stdio" {
+    provide { std.sys.Stdio.Capture, EventSink.JsonLines } {
+        EventSink.emit(.Hello { protocol: 2 })
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "{\"type\":\"hello\",\"protocol\":2}\n"
+    }
+    provide { std.sys.Stdio.Capture, EventSink.Text } {
+        EventSink.emit(.Started { protocol: 2, automation: "images", input_fields: [] })
+        EventSink.emit(.Artifact { path: "/tmp/a.webp" })
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Running images...")
+        assert out.contains("Artifact: /tmp/a.webp")
+    }
+    provide { std.sys.Stdio.Capture, EventSink.Null } {
+        EventSink.emit(.Hello { protocol: 2 })
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
