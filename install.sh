@@ -16,13 +16,17 @@ Usage:
   install.sh [--version <tag>] [--install-dir <path>]
 
 Options:
-  --version      Release tag to install (for example: v0.5.1 or 0.5.1)
+  --version      Release tag to install (for example: v0.18.0 or 0.18.0)
   --install-dir  Install directory (default: ~/.local/bin)
   -h, --help     Show this help message
 
 Environment:
-  R10N_INSTALL_DIR  Override install directory
+  R10N_INSTALL_DIR   Override install directory
   R10N_DOWNLOAD_URL  Override the release download base URL
+  R10N_THEME         Wordmark color theme (dark or light; default: dark)
+  R10N_ACCESSIBLE    Set to 1 for plain text banner and reduced output
+  R10N_NO_MOTION     Set to 1 to disable live progress bar output
+  NO_COLOR           Disable ANSI color output
 EOF
 }
 
@@ -77,6 +81,9 @@ esac
 case "$uname_s/$arch" in
   linux/x86_64)
     asset="r10n-linux-x86_64.tar.gz"
+    ;;
+  linux/arm64)
+    asset="r10n-linux-arm64.tar.gz"
     ;;
   darwin/arm64)
     asset="r10n-macos-arm64.tar.gz"
@@ -171,16 +178,14 @@ download_binary_asset() {
       esac
     fi
     if [ "${R10N_ACCESSIBLE:-}" != "1" ]; then
-      # BEGIN GENERATED R10N ASCII
       printf '%s\n' \
         '██████   ██  ██████  ███    ██' \
         '██   ██ ███ ██  ████ ████   ██' \
         '██████   ██ ██ ██ ██ ██ ██  ██' \
         '██   ██  ██ ████  ██ ██  ██ ██' \
         '██   ██  ██  ██████  ██   ████' >&2
-      # END GENERATED R10N ASCII
     else
-      printf 'r10n — routine automation\n' >&2
+      printf 'r10n · routine automation\n' >&2
     fi
     if [ "$use_color" -eq 1 ]; then
       printf '\033[0m' >&2
@@ -194,8 +199,6 @@ download_binary_asset() {
     brand_displayed=1
   fi
 
-  # Keep a live transfer meter when motion is allowed; accessible and reduced-motion
-  # modes show the announced expected MB value and the actual MB total afterward.
   if [ -t 2 ] && [ "${R10N_ACCESSIBLE:-}" != "1" ] && [ "${R10N_NO_MOTION:-}" != "1" ]; then
     if [ "$use_color" -eq 1 ]; then
       case "${R10N_THEME:-dark}" in
@@ -264,16 +267,30 @@ if [ "$downloaded" -ne 1 ]; then
 fi
 
 echo "Verifying checksum..."
-expected_hash=$(awk -v name="$asset" '$2 == name || $2 == "*"name { print $1; exit }' "$checksum_path")
-if [ -z "$expected_hash" ]; then
-  echo "Could not find checksum for $asset" >&2
-  exit 1
-fi
+expected_hash=$(awk -v name="$asset" '$2 == name || $2 == "*"name { print tolower($1); exit }' "$checksum_path")
+case "$expected_hash" in
+  ????????????????????????????????????????????????????????????????)
+    case "$expected_hash" in
+      *[!0-9a-f]*)
+        echo "Invalid SHA-256 digest in SHA256SUMS for $asset" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  "")
+    echo "Could not find checksum for $asset" >&2
+    exit 1
+    ;;
+  *)
+    echo "Invalid SHA-256 digest length in SHA256SUMS for $asset" >&2
+    exit 1
+    ;;
+esac
 
 if command -v sha256sum >/dev/null 2>&1; then
-  actual_hash=$(sha256sum "$artifact_path" | awk '{ print $1 }')
+  actual_hash=$(sha256sum "$artifact_path" | awk '{ print tolower($1) }')
 elif command -v shasum >/dev/null 2>&1; then
-  actual_hash=$(shasum -a 256 "$artifact_path" | awk '{ print $1 }')
+  actual_hash=$(shasum -a 256 "$artifact_path" | awk '{ print tolower($1) }')
 else
   echo "No SHA-256 tool found (sha256sum or shasum required)." >&2
   exit 1

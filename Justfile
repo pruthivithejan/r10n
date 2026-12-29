@@ -1,41 +1,42 @@
-# Thin shortcuts over setup.sh and scripts/. No build logic lives here.
+# Thin shortcuts over ./setup.sh. No build logic lives here.
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # List recipes
 default:
     @just --list
 
-# Install modules, hooks, and the locked dependency environment
+# Verify blood, fetch packages, and install Git hooks
 setup:
     ./setup.sh setup
 
-# Run the full shared check gate (Go, Python, docs, generated files)
+# Run the full verification gate (version, check, test, lint, docs)
 check:
     ./setup.sh check
 
-# Run both test suites
-test:
-    ./setup.sh test
+# Run the Blood test suite
+test *args:
+    ./setup.sh test {{args}}
 
-# Run the Go CLI from source: just run list
+# Run Blood lints
+lint:
+    ./setup.sh lint
+
+# Run r10n from source: just run list
 run *args:
-    go run ./cmd/r10n {{args}}
-
-# Regenerate registry-derived Go flags, brand assets, and homepage cards
-gen:
-    uv run --locked python scripts/generate_flag_schema.py
-    uv run --locked python scripts/generate_brand_assets.py
-    uv run --locked python scripts/render_home_automations.py
-
-# Preview the documentation with the generated home cards
-serve:
-    uv run --locked python scripts/render_home_automations.py
-    uv run --locked zensical serve
+    ./setup.sh run {{args}}
 
 # Build the documentation site
 docs:
     ./setup.sh docs
 
-# Build the native release bundle
+# Build and serve the documentation site locally
+serve:
+    ./setup.sh serve
+
+# Build, smoke-test, and package the host-native release archive
 build:
     ./setup.sh build
+
+# Verify package.blood and src/version.blood match
+version:
+    ./setup.sh version

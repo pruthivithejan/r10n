@@ -2,7 +2,7 @@
 pre-commit:
   commands:
     staged:
-      run: uv run --locked python scripts/check.py staged
+      run: bash setup.sh check-staged
 
 pre-push:
   commands:
