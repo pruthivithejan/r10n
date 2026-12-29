@@ -1,0 +1,217 @@
+namespace r10n.automations.fill_pdfs
+
+priv fn build_minimal_pdf(width: u64, height: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+
+    let o1 = out.len()
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+
+    let o2 = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+
+    let o3 = out.len()
+    out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ")
+    out.push_u64(width)
+    out.push_byte(32u8)
+    out.push_u64(height)
+    out.push_str("] /Resources << >> /Contents 4 0 R >>\nendobj\n")
+
+    let stream = "q\n0.9 0.9 0.9 rg\n0 0 100 100 re f\nQ\n"
+    let o4 = out.len()
+    out.push_str("4 0 obj\n<< /Length ")
+    out.push_u64(stream.len())
+    out.push_str(" >>\nstream\n")
+    out.push_str(stream)
+    out.push_str("endstream\nendobj\n")
+
+    let xref_pos = out.len()
+    out.push_str("xref\n0 5\n")
+    out.push_str("0000000000 65535 f \n")
+    push_u64_padded(mut out, o1, 10)
+    out.push_str(" 00000 n \n")
+    push_u64_padded(mut out, o2, 10)
+    out.push_str(" 00000 n \n")
+    push_u64_padded(mut out, o3, 10)
+    out.push_str(" 00000 n \n")
+    push_u64_padded(mut out, o4, 10)
+    out.push_str(" 00000 n \n")
+    out.push_str("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n")
+    out.push_u64(xref_pos)
+    out.push_str("\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_sample_profile(template_path: str, output_dir: str) -> r10n.settings.PdfProfile {
+    let fields: Map<str, r10n.settings.PdfFieldConfig> = Map.new()
+    fields.insert("name", r10n.settings.PdfFieldConfig {
+        x: 396.0,
+        y: 320.0,
+        font_size: 28.0,
+        font_weight: "bold",
+        alignment: "center",
+        color: [26.0, 26.0, 26.0],
+        max_width: 300.0,
+    })
+    fields.insert("position", r10n.settings.PdfFieldConfig {
+        x: 396.0,
+        y: 260.0,
+        font_size: 16.0,
+        font_weight: "400",
+        alignment: "center",
+        color: [0.2, 0.4, 0.6],
+        max_width: 0.0,
+    })
+    r10n.settings.PdfProfile {
+        template_pdf: template_path.clone(),
+        output_directory: output_dir.clone(),
+        font_family: "Helvetica",
+        fields,
+    }
+}
+
+priv fn build_synthetic_xlsx() -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    let ss = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><si><t>Full Name</t></si><si><t>Role</t></si><si><t>Alice &amp; Bob</t></si><si><t>Lead</t></si></sst>"
+    let sheet = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Report Title</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"s\"><v>0</v></c><c r=\"C2\" t=\"s\"><v>1</v></c></row><row r=\"3\"><c r=\"A3\" t=\"s\"><v>2</v></c><c r=\"C3\" t=\"s\"><v>3</v></c></row><row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>Carol</t></is></c><c r=\"C4\" t=\"inlineStr\"><is><t>Design</t></is></c></row></sheetData></worksheet>"
+    arch.put("xl/sharedStrings.xml", std.bytes.of_str(ss), .Stored)?
+    arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet), .Deflated)?
+    arch.to_bytes()
+}
+
+test "load_recipients parses CSV with BOM and misaligned index shift" {
+    provide { std.sys.MemFs() } {
+        let bom_csv = std.bytes.Bytes.new()
+        bom_csv.push_bytes([0xefu8, 0xbbu8, 0xbfu8])
+        bom_csv.push_str("Full Name,Position,E-mail\n")
+        bom_csv.push_str("Ada Lovelace,Speaker,ada@example.com\n")
+        bom_csv.push_str("1,Grace Hopper,Organizer,extra-role\n")
+        bom_csv.push_str("   ,Skipped,\n")
+        std.sys.Fs.write("people.csv", std.bytes.Bytes.into_vec(move bom_csv))?
+
+        let rows = load_recipients("people.csv")?
+        assert rows.len() == 2
+        assert rows[0].lookup("name") == .Some("Ada Lovelace")
+        assert rows[0].lookup("position") == .Some("Speaker")
+        assert rows[1].lookup("name") == .Some("Grace Hopper")
+        assert rows[1].lookup("position") == .Some("Organizer")
+    }
+}
+
+test "load_recipients parses TXT TSV skipping blanks and comments" {
+    provide { std.sys.MemFs() } {
+        let txt = "\n# comment line\nAlice\tPresident\n  \nBob\n"
+        std.sys.Fs.write("names.txt", std.bytes.of_str(txt))?
+
+        let rows = load_recipients("names.txt")?
+        assert rows.len() == 2
+        assert rows[0].lookup("name") == .Some("Alice")
+        assert rows[0].lookup("position") == .Some("President")
+        assert rows[1].lookup("name") == .Some("Bob")
+        assert rows[1].lookup("position") == .Some("")
+    }
+}
+
+test "load_recipients parses XLSX shared and inline strings" {
+    provide { std.sys.MemFs() } {
+        let xlsx = build_synthetic_xlsx()?
+        std.sys.Fs.write("list.xlsx", xlsx)?
+
+        let rows = load_recipients("list.xlsx")?
+        assert rows.len() == 2
+        assert rows[0].lookup("name") == .Some("Alice & Bob")
+        assert rows[0].lookup("position") == .Some("Lead")
+        assert rows[1].lookup("name") == .Some("Carol")
+        assert rows[1].lookup("position") == .Some("Design")
+    }
+}
+
+test "inspect_pdf returns mediabox dimensions and filtered fields" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.write("tpl.pdf", build_minimal_pdf(792, 612))?
+        std.sys.Fs.write("rec.csv", std.bytes.of_str("Name,Position,Email\nNimal Perera,Winner,nimal@example.com\n"))?
+
+        let info = inspect_pdf("tpl.pdf", "rec.csv")?
+        assert info.page_width == 792.0
+        assert info.page_height == 612.0
+        assert info.fields == ["name", "position"]
+        assert info.sample.lookup("name") == .Some("Nimal Perera")
+
+        let info_no_rec = inspect_pdf("tpl.pdf", "")?
+        assert info_no_rec.fields.len() == 0
+        assert info_no_rec.page_width == 792.0
+    }
+}
+
+test "preview_pdf_ascii renders bordered canvas with placed text" {
+    let profile = make_sample_profile("tpl.pdf", "out")
+    let sample: Map<str, str> = Map.new()
+    sample.insert("name", "Ada")
+    sample.insert("position", "Winner")
+    let art = preview_pdf_ascii(792.0, 612.0, profile, sample)
+    assert(art.starts_with("+"))
+    assert(art.ends_with("+"))
+    assert(art.contains("|"))
+    assert(art.contains("Ada"))
+    assert(art.contains("Winner"))
+}
+
+test "fill_single_pdf preserves template bytes and appends valid incremental update" {
+    let tpl = build_minimal_pdf(792, 612)
+    let profile = make_sample_profile("tpl.pdf", "out")
+    profile.font_family = "Times"
+    let rec: Map<str, str> = Map.new()
+    rec.insert("name", "A Very Long Recipient (Name) That Triggers Shrink")
+    rec.insert("position", "Finalist With More Than Twenty Characters")
+
+    let filled = fill_single_pdf(tpl, profile, rec)?
+    assert(filled.len() > tpl.len())
+    // Exact original template bytes preserved at start.
+    for i in 0..tpl.len() {
+        assert filled[i] == tpl[i]
+    }
+
+    let filled_str = std.text.from_utf8_slice(filled) catch {
+        std.Malformed { .. } => fail PdfError { message: "output PDF not ASCII/UTF-8" },
+    }
+    assert(filled_str.contains("/Prev "))
+    assert(filled_str.contains("/BaseFont /Times-Bold"))
+    assert(filled_str.contains("/BaseFont /Times-Roman"))
+    assert(filled_str.contains("%%EOF"))
+
+    let doc = pdf.parse_doc(filled)?
+    let summary = pdf.check_doc(filled, mut doc)?
+    assert summary.pages == 1
+    let pages = pdf.collect_pages(filled, mut doc)?
+    let extracted = std.bytes.Bytes.new()
+    pdf.extract_all_text(filled, mut doc, pages, mut extracted)?
+    let text = extracted.to_str() catch { std.Malformed { .. } => "" }
+    assert(text.contains("A Very Long Recipient"))
+    assert(text.contains("Finalist"))
+}
+
+test "run generates PDFs via MemFs and resolves duplicate filenames" {
+    provide { std.sys.MemFs(), r10n.events.EventSink.Null } {
+        std.sys.Fs.write("tpl.pdf", build_minimal_pdf(792, 612))?
+        std.sys.Fs.write("rec.csv", std.bytes.of_str("Name,Position\nSahan Silva,Member\nSahan Silva,Member\n"))?
+
+        let doc = r10n.settings.defaults()
+        doc.active_pdf_profile = "cert"
+        doc.pdf_profiles.insert("cert", make_sample_profile("tpl.pdf", "out/certs"))
+
+        let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        payload.insert("recipients_file", .StrVal("rec.csv"))
+        payload.insert("config_profile", .StrVal(""))
+
+        let res = run(payload, doc)?
+        assert(res.success)
+        assert res.status == "succeeded"
+        assert res.artifacts.len() == 2
+        assert(res.artifacts[0] != res.artifacts[1])
+        assert(res.raw_json.contains("\"generated\":2"))
+
+        let b0 = std.sys.Fs.read(res.artifacts[0])?
+        let p0 = pdf.parse_doc(b0)?
+        assert pdf.quick_page_count(b0, mut p0)? == 1
+    }
+}

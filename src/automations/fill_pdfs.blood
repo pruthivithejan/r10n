@@ -1,0 +1,1511 @@
+namespace r10n.automations.fill_pdfs
+
+/// Error returned while inspecting, parsing recipients for, or filling PDFs.
+@derive(std.Eq)
+pub struct PdfError {
+    pub message: str,
+}
+
+impl std.Show for PdfError {
+    fn show(e: PdfError, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+/// First-page geometry and merge-field summary returned by `inspect_pdf`.
+pub struct PdfInspection {
+    pub template_pdf: str,
+    pub page_width: f64,
+    pub page_height: f64,
+    pub fields: Vec<str>,
+    pub sample: Map<str, str>,
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    std.text.ascii_lower_str(s).ends_with(std.text.ascii_lower_str(suffix))
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn map_non_empty(m: Map<str, str>, key: str) -> Option<str> {
+    match m.lookup(key) {
+        .Some(v) => {
+            if v.trim().is_empty() {
+                .None
+            } else {
+                .Some(v)
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn first_non_empty(m: Map<str, str>, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        if map_non_empty(m, k) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn strip_bom_slice(data: [u8]) -> [u8] {
+    let skip = csv.bom_len(data)
+    if skip > 0 && skip <= data.len() {
+        data[skip..data.len()]
+    } else {
+        data
+    }
+}
+
+priv fn is_header_keyword(h: str) -> bool {
+    match h {
+        "name" | "full name" | "full_name" | "recipient" | "position" | "role" => true,
+        _ => false,
+    }
+}
+
+priv fn is_email_header(h: str) -> bool {
+    let lower = std.text.ascii_lower_str(h.trim())
+    match lower {
+        "email" | "e-mail" | "email_address" | "email address" => true,
+        _ => false,
+    }
+}
+
+priv fn load_csv_recipients(raw: [u8]) -> Vec<Map<str, str>> fails { PdfError } {
+    let data = strip_bom_slice(raw)
+    let opts = csv.Options.rfc4180()
+    let cur = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+
+    let first_row = cur.next_record(data, opts, mut rec) catch {
+        err => fail PdfError { message: "invalid CSV recipients file" },
+    }
+    if first_row is .None {
+        return []
+    }
+
+    let headers: Vec<str> = []
+    for i in 0..rec.len() {
+        let h_str = std.text.from_utf8_slice(rec.field(i)) catch {
+            std.Malformed { .. } => fail PdfError { message: "CSV header contains invalid UTF-8" },
+        }
+        headers.push(std.text.ascii_lower_str(h_str.trim()))
+    }
+
+    let recipients: Vec<Map<str, str>> = []
+    while true {
+        let next = cur.next_record(data, opts, mut rec) catch {
+            err => fail PdfError { message: "invalid CSV row" },
+        }
+        if next is .None {
+            break
+        }
+        let normalized: Map<str, str> = Map.new()
+        let extras: Vec<str> = []
+        for i in 0..rec.len() {
+            let val_str = std.text.from_utf8_slice(rec.field(i)) catch {
+                std.Malformed { .. } => fail PdfError { message: "CSV cell contains invalid UTF-8" },
+            }
+            let val = val_str.trim()
+            if i < headers.len() {
+                let key = headers[i]
+                if !key.is_empty() {
+                    normalized.insert(key.clone(), val)
+                }
+            } else {
+                extras.push(val)
+            }
+        }
+
+        let maybe_name = first_non_empty(normalized, ["name", "full_name", "full name", "recipient"])
+        if maybe_name is .Some(raw_name) {
+            if is_ascii_digits(raw_name.trim()) {
+                if first_non_empty(normalized, ["position", "role", "designation"]) is .Some(shifted_name) {
+                    maybe_name = .Some(shifted_name)
+                    let shifted_pos: Option<str> = match map_non_empty(normalized, "e-mail") {
+                        .Some(p) => .Some(p),
+                        .None => {
+                            if extras.len() > 0 && !extras[0].is_empty() {
+                                .Some(extras[0].clone())
+                            } else {
+                                .None
+                            }
+                        },
+                    }
+                    if shifted_pos is .Some(pos) {
+                        normalized.insert("position", pos)
+                    }
+                }
+            }
+        }
+
+        if maybe_name is .Some(name) {
+            normalized.insert("name", name)
+            recipients.push(normalized)
+        }
+    }
+    recipients
+}
+
+priv fn load_txt_recipients(raw: [u8]) -> Vec<Map<str, str>> fails { PdfError } {
+    let data = strip_bom_slice(raw)
+    let text = std.text.from_utf8_slice(data) catch {
+        std.Malformed { .. } => fail PdfError { message: "recipients file is not valid UTF-8" },
+    }
+    let recipients: Vec<Map<str, str>> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let parts = line.split("\t")
+        let row: Map<str, str> = Map.new()
+        if parts.len() >= 2 {
+            row.insert("name", parts[0].trim())
+            row.insert("position", parts[1].trim())
+            recipients.push(row)
+        } else if parts.len() == 1 {
+            row.insert("name", parts[0].trim())
+            row.insert("position", "")
+            recipients.push(row)
+        }
+    }
+    recipients
+}
+
+priv fn xml_local_eq(tok: xml.Token, buf: [u8], name: str) -> bool {
+    let local = tok.local(buf)
+    if local.len() != name.len() {
+        return false
+    }
+    for i in 0..local.len() {
+        if local[i] != name.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_col_index(cell_ref: str) -> Option<u64> {
+    let col: u64 = 0
+    let saw_letter = false
+    for i in 0..cell_ref.len() {
+        let b = std.text.ascii_upper(cell_ref.byte(i))
+        if b >= 65u8 && b <= 90u8 {
+            saw_letter = true
+            col = col * 26 + (b - 64u8).to_u64()
+        } else {
+            break
+        }
+    }
+    if saw_letter && col > 0 {
+        .Some(col - 1)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_xlsx_shared_strings(data: [u8]) -> Vec<str> fails { PdfError } {
+    let scanner = xml.Scanner.new()
+    scanner.push(data)
+    scanner.finish()
+    let out: Vec<str> = []
+    let in_si = false
+    let in_t = false
+    let buf_bytes = std.bytes.Bytes.new()
+
+    while true {
+        let step = scanner.next() catch {
+            _err => fail PdfError { message: "invalid XLSX sharedStrings.xml" },
+        }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if xml_local_eq(token, buf, "si") {
+                            in_si = true
+                            buf_bytes.clear()
+                        } else if in_si && xml_local_eq(token, buf, "t") {
+                            in_t = true
+                        }
+                    },
+                    .EndTag => {
+                        if xml_local_eq(token, buf, "t") {
+                            in_t = false
+                        } else if in_si && xml_local_eq(token, buf, "si") {
+                            in_si = false
+                            let s = buf_bytes.to_str() catch {
+                                std.Malformed { .. } => fail PdfError { message: "shared string is not valid UTF-8" },
+                            }
+                            out.push(s)
+                        }
+                    },
+                    .EmptyTag => {
+                        if xml_local_eq(token, buf, "si") {
+                            out.push("")
+                        }
+                    },
+                    .Text | .Cdata => {
+                        if in_si && in_t {
+                            if token.kind == .Cdata {
+                                buf_bytes.push_bytes(token.content(buf))
+                            } else {
+                                xml.decode_into(token.content(buf), mut buf_bytes)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    out
+}
+
+priv fn parse_xlsx_rows(data: [u8], shared: Vec<str>) -> Vec<Vec<str>> fails { PdfError } {
+    let scanner = xml.Scanner.new()
+    scanner.push(data)
+    scanner.finish()
+    let rows: Vec<Vec<str>> = []
+    let cur_row: Vec<str> = []
+    let in_row = false
+    let in_cell = false
+    let in_val = false
+    let in_inline = false
+    let in_inline_t = false
+    let cell_type = ""
+    let cell_col: u64 = 0
+    let cell_buf = std.bytes.Bytes.new()
+
+    while true {
+        let step = scanner.next() catch {
+            _err => fail PdfError { message: "invalid XLSX worksheet XML" },
+        }
+        match step {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if xml_local_eq(token, buf, "row") {
+                            in_row = true
+                            cur_row = []
+                            cell_col = 0
+                        } else if in_row && xml_local_eq(token, buf, "c") {
+                            in_cell = true
+                            cell_type = ""
+                            cell_buf.clear()
+                            if token.attr(buf, "t") is .Some(ta) {
+                                cell_type = ta.value(buf)
+                            }
+                            if token.attr(buf, "r") is .Some(ra) {
+                                if parse_col_index(ra.value(buf)) is .Some(cidx) {
+                                    cell_col = cidx
+                                }
+                            }
+                        } else if in_cell && xml_local_eq(token, buf, "v") {
+                            in_val = true
+                        } else if in_cell && xml_local_eq(token, buf, "is") {
+                            in_inline = true
+                        } else if in_inline && xml_local_eq(token, buf, "t") {
+                            in_inline_t = true
+                        }
+                    },
+                    .EndTag => {
+                        if xml_local_eq(token, buf, "t") {
+                            in_inline_t = false
+                        } else if xml_local_eq(token, buf, "is") {
+                            in_inline = false
+                        } else if xml_local_eq(token, buf, "v") {
+                            in_val = false
+                        } else if in_cell && xml_local_eq(token, buf, "c") {
+                            let raw_val = cell_buf.to_str() catch {
+                                std.Malformed { .. } => fail PdfError { message: "XLSX cell is not valid UTF-8" },
+                            }
+                            let resolved = if cell_type == "s" {
+                                let idx = std.num.parse_u64(raw_val.trim()) catch {
+                                    _err => fail PdfError { message: "invalid XLSX shared string index" },
+                                }
+                                if idx < shared.len() { shared[idx].clone() } else { "" }
+                            } else {
+                                raw_val
+                            }
+                            while cur_row.len() < cell_col {
+                                cur_row.push("")
+                            }
+                            if cell_col == cur_row.len() {
+                                cur_row.push(resolved)
+                            } else {
+                                cur_row[cell_col] = resolved
+                            }
+                            cell_col += 1
+                            in_cell = false
+                        } else if in_row && xml_local_eq(token, buf, "row") {
+                            rows.push(cur_row)
+                            cur_row = []
+                            in_row = false
+                        }
+                    },
+                    .EmptyTag => {
+                        if in_row && xml_local_eq(token, buf, "c") {
+                            if token.attr(buf, "r") is .Some(ra) {
+                                if parse_col_index(ra.value(buf)) is .Some(cidx) {
+                                    cell_col = cidx
+                                }
+                            }
+                            while cur_row.len() <= cell_col {
+                                cur_row.push("")
+                            }
+                            cell_col += 1
+                        }
+                    },
+                    .Text | .Cdata => {
+                        if in_val || in_inline_t {
+                            if token.kind == .Cdata {
+                                cell_buf.push_bytes(token.content(buf))
+                            } else {
+                                xml.decode_into(token.content(buf), mut cell_buf)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    rows
+}
+
+priv fn load_xlsx_recipients(raw: [u8]) -> Vec<Map<str, str>> fails { PdfError } {
+    let archive = zip.Archive.from_bytes(raw) catch {
+        _err => fail PdfError { message: "invalid XLSX archive" },
+    }
+    let opts = zip.Options.default()
+    let shared: Vec<str> = []
+    if archive.find("xl/sharedStrings.xml") is .Some(_) {
+        let ss_bytes = archive.bytes("xl/sharedStrings.xml", opts) catch {
+            _err => fail PdfError { message: "failed to read XLSX sharedStrings.xml" },
+        }
+        shared = parse_xlsx_shared_strings(ss_bytes)?
+    }
+    let sheet_bytes = archive.bytes("xl/worksheets/sheet1.xml", opts) catch {
+        _err => fail PdfError { message: "XLSX workbook missing xl/worksheets/sheet1.xml" },
+    }
+    let rows = parse_xlsx_rows(sheet_bytes, shared)?
+
+    let header_idx: u64 = 0
+    let found_header = false
+    let headers: Vec<str> = []
+    for r_i in 0..rows.len() {
+        let row = rows[r_i]
+        let candidate: Vec<str> = []
+        let matches = false
+        for cell in row {
+            let h = std.text.ascii_lower_str(cell.trim())
+            if is_header_keyword(h) {
+                matches = true
+            }
+            candidate.push(h)
+        }
+        if matches {
+            header_idx = r_i
+            headers = candidate
+            found_header = true
+            break
+        }
+    }
+    if !found_header {
+        fail PdfError { message: "Could not find a header row in the XLSX file" }
+    }
+
+    let recipients: Vec<Map<str, str>> = []
+    for r_i in (header_idx + 1)..rows.len() {
+        let row = rows[r_i]
+        let any_non_empty = false
+        for cell in row {
+            if !cell.trim().is_empty() {
+                any_non_empty = true
+                break
+            }
+        }
+        if !any_non_empty {
+            continue
+        }
+        let normalized: Map<str, str> = Map.new()
+        for c_i in 0..headers.len() {
+            let key = headers[c_i]
+            if !key.is_empty() && c_i < row.len() {
+                normalized.insert(key.clone(), row[c_i].trim())
+            }
+        }
+        if first_non_empty(normalized, ["name", "full name", "full_name", "recipient"]) is .Some(name) {
+            normalized.insert("name", name)
+            let pos = first_non_empty(normalized, ["position", "role", "designation"]) ?? ""
+            normalized.insert("position", pos)
+            recipients.push(normalized)
+        }
+    }
+    recipients
+}
+
+/// Loads recipient records from a `.csv`, `.xlsx`, or `.txt`/TSV file.
+pub fn load_recipients(path: str) -> Vec<Map<str, str>> needs { std.sys.Fs } fails { std.sys.IoError, PdfError } {
+    if !std.sys.Fs.exists(path)? {
+        fail std.sys.IoError { kind: .NotFound, path: path.clone() }
+    }
+    let bytes = std.sys.Fs.read(path)?
+    if ends_with_ci(path, ".xlsx") {
+        load_xlsx_recipients(bytes)?
+    } else if ends_with_ci(path, ".csv") {
+        load_csv_recipients(bytes)?
+    } else {
+        load_txt_recipients(bytes)?
+    }
+}
+
+priv fn pdf_number_as_f64(main: [u8], doc: pdf.Doc, id: pdf.ObjId) -> Option<f64> {
+    let pool = doc.arena.pool()
+    let os = doc.objstm_pool.view_of()
+    match pdf.arena_get(doc.arena, id) {
+        .Int(v) => .Some(v.to_f64()),
+        .Real(sp) => {
+            let s = pdf.span_to_str_lossy(main, pool, os, sp)
+            try {
+                .Some(std.num.parse_f64(s.trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn read_mediabox_size(data: [u8], mut doc: pdf.Doc, page: pdf.PageInfo) -> (f64, f64) {
+    let page_dict = pdf.get_obj(data, mut doc, page.obj_num) catch {
+        _err => return (612.0, 792.0),
+    }
+    let mb_opt = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), page_dict, std.bytes.of_str("MediaBox"))
+    let resolved_opt: Option<pdf.ObjId> = match mb_opt {
+        .Some(id) => .Some(id),
+        .None => page.inh_mediabox,
+    }
+    let .Some(mb_id) = resolved_opt else {
+        return (612.0, 792.0)
+    }
+    let mb_res = pdf.resolve_obj(data, mut doc, mb_id) catch {
+        _err => return (612.0, 792.0),
+    }
+    match pdf.arena_get(doc.arena, mb_res) {
+        .Array { start, len } => {
+            if len < 4 {
+                return (612.0, 792.0)
+            }
+            let items = doc.arena.items()
+            let s = start.to_u64()
+            let x0 = pdf_number_as_f64(data, doc, items[s]) ?? 0.0
+            let y0 = pdf_number_as_f64(data, doc, items[s + 1]) ?? 0.0
+            let x1 = pdf_number_as_f64(data, doc, items[s + 2]) ?? 612.0
+            let y1 = pdf_number_as_f64(data, doc, items[s + 3]) ?? 792.0
+            let w = abs_f64(x1 - x0)
+            let h = abs_f64(y1 - y0)
+            if w > 0.0 && h > 0.0 {
+                (w, h)
+            } else {
+                (612.0, 792.0)
+            }
+        },
+        _ => (612.0, 792.0),
+    }
+}
+
+/// Inspects a PDF template's first-page dimensions and optional recipient merge fields.
+pub fn inspect_pdf(
+    template_path: str,
+    recipients_path: str,
+) -> PdfInspection needs { std.sys.Fs } fails { std.sys.IoError, PdfError } {
+    if !std.sys.Fs.exists(template_path)? {
+        fail std.sys.IoError { kind: .NotFound, path: template_path.clone() }
+    }
+    let data = std.sys.Fs.read(template_path)?
+    let doc = pdf.parse_doc(data) catch {
+        e => fail PdfError { message: "failed to parse PDF template: ${pdf.format_pdf_error(e)}" },
+    }
+    let pages = pdf.collect_pages(data, mut doc) catch {
+        e => fail PdfError { message: "failed to read PDF pages: ${pdf.format_pdf_error(e)}" },
+    }
+    if pages.len() == 0 {
+        fail PdfError { message: "PDF template has no pages" }
+    }
+    let (page_width, page_height) = read_mediabox_size(data, mut doc, pages[0])
+    let fields: Vec<str> = []
+    let sample: Map<str, str> = Map.new()
+
+    if !recipients_path.trim().is_empty() {
+        let rows = load_recipients(recipients_path.trim())?
+        if rows.len() > 0 {
+            sample = rows[0].clone()
+            sample.for_each { k, _v =>
+                if !is_email_header(k) {
+                    fields.push(k.clone())
+                }
+            }
+            fields.sort()
+        }
+    }
+
+    PdfInspection {
+        template_pdf: template_path.clone(),
+        page_width,
+        page_height,
+        fields,
+        sample,
+    }
+}
+
+priv fn default_sample_label(field_name: str) -> str {
+    field_name.replace("_", " ")
+}
+
+/// Renders a bordered terminal-safe ASCII layout preview of `profile` fields.
+pub fn preview_pdf_ascii(
+    width: f64,
+    height: f64,
+    profile: r10n.settings.PdfProfile,
+    sample: Map<str, str>,
+) -> str {
+    let inner_w: u64 = 68
+    let inner_h: u64 = 18
+    let safe_w = if width > 0.0 { width } else { 612.0 }
+    let safe_h = if height > 0.0 { height } else { 792.0 }
+
+    let grid: Vec<u8> = Vec.filled(inner_w * inner_h, 32u8)
+
+    profile.fields.for_each { field_name, cfg =>
+        let text = match map_non_empty(sample, field_name) {
+            .Some(v) => v,
+            .None => default_sample_label(field_name),
+        }
+        let col_f = (cfg.x / safe_w) * (inner_w - 1).to_f64()
+        let row_f = (1.0 - (cfg.y / safe_h)) * (inner_h - 1).to_f64()
+        let row_i = row_f.to_i64()
+        if row_i < 0 {
+            row_i = 0
+        } else if row_i >= inner_h.to_i64() {
+            row_i = inner_h.to_i64() - 1
+        }
+        let align = if cfg.alignment.is_empty() { "left" } else { std.text.ascii_lower_str(cfg.alignment) }
+        let tlen = text.len().to_i64()
+        let start_col = col_f.to_i64()
+        if align == "center" {
+            start_col = start_col - (tlen / 2)
+        } else if align == "right" {
+            start_col = start_col - tlen
+        }
+        if start_col < 0 {
+            start_col = 0
+        }
+        let row_u = row_i.to_u64()
+        for ci in 0..text.len() {
+            let col_u = start_col.to_u64() + ci
+            if col_u >= inner_w {
+                break
+            }
+            let ch = text.byte(ci)
+            if ch >= 32u8 && ch <= 126u8 {
+                grid[row_u * inner_w + col_u] = ch
+            } else {
+                grid[row_u * inner_w + col_u] = 63u8
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte(43u8)
+    for _ in 0..inner_w {
+        out.push_byte(45u8)
+    }
+    out.push_byte(43u8)
+    out.push_byte(10u8)
+
+    for r in 0..inner_h {
+        out.push_byte(124u8)
+        let base = r * inner_w
+        out.push_bytes(grid[base..(base + inner_w)])
+        out.push_byte(124u8)
+        out.push_byte(10u8)
+    }
+
+    out.push_byte(43u8)
+    for _ in 0..inner_w {
+        out.push_byte(45u8)
+    }
+    out.push_byte(43u8)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn parse_font_weight(weight: str) -> i64 {
+    let w = std.text.ascii_lower_str(weight.trim())
+    if w == "bold" {
+        return 700
+    }
+    if w.is_empty() || w == "normal" {
+        return 400
+    }
+    std.num.parse_i64(w) catch {
+        _err => 400,
+    }
+}
+
+priv fn resolve_base14_font(family: str, weight: str) -> str {
+    let bold = parse_font_weight(weight) >= 600
+    let fam = std.text.ascii_lower_str(family.trim())
+    match fam {
+        "times" | "times-roman" | "serif" => if bold { "Times-Bold" } else { "Times-Roman" },
+        "courier" | "monospace" => if bold { "Courier-Bold" } else { "Courier" },
+        _ => if bold { "Helvetica-Bold" } else { "Helvetica" },
+    }
+}
+
+priv fn approx_char_width_em(font_name: str, b: u8) -> f64 {
+    if font_name.starts_with("Courier") {
+        return 0.6
+    }
+    let is_bold = font_name.ends_with("Bold")
+    let w: f64 = match b {
+        32u8 => 0.278,
+        33u8 | 39u8 | 44u8 | 46u8 | 58u8 | 59u8 | 105u8 | 106u8 | 108u8 | 124u8 => 0.25,
+        40u8 | 41u8 | 45u8 | 47u8 | 73u8 | 91u8 | 93u8 | 102u8 | 114u8 | 116u8 => 0.33,
+        34u8 | 96u8 => 0.35,
+        107u8 | 115u8 | 118u8 | 120u8 | 122u8 => 0.50,
+        77u8 | 87u8 | 109u8 => 0.84,
+        119u8 => 0.72,
+        c if c >= 65u8 && c <= 90u8 => 0.67,
+        c if c >= 97u8 && c <= 122u8 => 0.53,
+        c if c >= 48u8 && c <= 57u8 => 0.556,
+        37u8 | 64u8 => 0.90,
+        _ => 0.55,
+    }
+    if is_bold { w * 1.04 } else { w }
+}
+
+priv fn measure_text_width(text: str, font_name: str, font_size: f64) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..text.len() {
+        total = total + approx_char_width_em(font_name, text.byte(i))
+    }
+    total * font_size
+}
+
+priv fn round_to_tenth(x: f64) -> f64 {
+    let scaled = (x * 10.0 + 0.5).to_i64()
+    scaled.to_f64() / 10.0
+}
+
+priv fn round_to_int_f64(x: f64) -> f64 {
+    (x + 0.5).to_i64().to_f64()
+}
+
+priv fn push_pdf_num(mut out: std.bytes.Bytes, x: f64) {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, x, 3u8)
+    if s.is_empty() || s == "-0" {
+        out.push_byte(48u8)
+    } else {
+        out.push_str(s)
+    }
+}
+
+priv fn push_pdf_escaped_literal(mut out: std.bytes.Bytes, text: str) {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 40u8 {
+            out.push_str("\\(")
+        } else if b == 41u8 {
+            out.push_str("\\)")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b >= 32u8 && b <= 126u8 {
+            out.push_byte(b)
+        } else {
+            let d2 = (b / 64u8) + 48u8
+            let d1 = ((b / 8u8) % 8u8) + 48u8
+            let d0 = (b % 8u8) + 48u8
+            out.push_byte(92u8)
+            out.push_byte(d2)
+            out.push_byte(d1)
+            out.push_byte(d0)
+        }
+    }
+}
+
+priv fn resolve_rgb_color(color: Vec<f64>) -> (f64, f64, f64) {
+    if color.len() != 3 {
+        return (0.0, 0.0, 0.0)
+    }
+    let c0 = color[0]
+    let c1 = color[1]
+    let c2 = color[2]
+    let unit = c0 >= 0.0 && c0 <= 1.0 && c1 >= 0.0 && c1 <= 1.0 && c2 >= 0.0 && c2 <= 1.0
+    if unit {
+        (c0, c1, c2)
+    } else {
+        (
+            std.num.clamp(c0 / 255.0, 0.0, 1.0),
+            std.num.clamp(c1 / 255.0, 0.0, 1.0),
+            std.num.clamp(c2 / 255.0, 0.0, 1.0),
+        )
+    }
+}
+
+priv fn serialize_pdf_name_bytes(mut out: std.bytes.Bytes, name: [u8]) {
+    out.push_byte(47u8)
+    for b in name {
+        if b > 32u8 && b < 127u8 && b != 35u8 && b != 47u8 && b != 40u8 && b != 41u8 && b != 60u8 && b != 62u8 && b != 91u8 && b != 93u8 && b != 123u8 && b != 125u8 && b != 37u8 {
+            out.push_byte(b)
+        } else {
+            let hex = "0123456789ABCDEF"
+            out.push_byte(35u8)
+            out.push_byte(hex.byte((b / 16u8).to_u64()))
+            out.push_byte(hex.byte((b % 16u8).to_u64()))
+        }
+    }
+}
+
+priv fn span_bytes_copy(main: [u8], pool: [u8], os: [u8], sp: pdf.ByteSpan) -> Vec<u8> {
+    let tmp = std.bytes.Bytes.new()
+    pdf.push_span(mut tmp, main, pool, os, sp)
+    std.bytes.Bytes.into_vec(move tmp)
+}
+
+priv fn serialize_pdf_obj(
+    mut out: std.bytes.Bytes,
+    main: [u8],
+    doc: pdf.Doc,
+    id: pdf.ObjId,
+    depth: u64,
+) fails { PdfError } {
+    if depth > 64 {
+        fail PdfError { message: "PDF object nesting too deep" }
+    }
+    let pool = doc.arena.pool()
+    let os = doc.objstm_pool.view_of()
+    match pdf.arena_get(doc.arena, id) {
+        .Null => out.push_str("null"),
+        .Bool(true) => out.push_str("true"),
+        .Bool(false) => out.push_str("false"),
+        .Int(v) => out.push_i64(v),
+        .Real(sp) => pdf.push_span(mut out, main, pool, os, sp),
+        .Name(sp) => {
+            let raw = span_bytes_copy(main, pool, os, sp)
+            serialize_pdf_name_bytes(mut out, raw)
+        },
+        .Str(sp) => {
+            let raw = span_bytes_copy(main, pool, os, sp)
+            out.push_byte(40u8)
+            for b in raw {
+                if b == 92u8 {
+                    out.push_str("\\\\")
+                } else if b == 40u8 {
+                    out.push_str("\\(")
+                } else if b == 41u8 {
+                    out.push_str("\\)")
+                } else {
+                    out.push_byte(b)
+                }
+            }
+            out.push_byte(41u8)
+        },
+        .Ref { num, gen } => {
+            out.push_u64(num.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(gen.to_u64())
+            out.push_str(" R")
+        },
+        .Array { start, len } => {
+            out.push_str("[ ")
+            let items = doc.arena.items()
+            let s = start.to_u64()
+            for i in 0..len.to_u64() {
+                serialize_pdf_obj(mut out, main, doc, items[s + i], depth + 1)?
+                out.push_byte(32u8)
+            }
+            out.push_byte(93u8)
+        },
+        .Dict { start, len } => {
+            out.push_str("<< ")
+            let entries = doc.arena.entries()
+            let s = start.to_u64()
+            for i in 0..len.to_u64() {
+                let e = entries[s + i]
+                let kbytes = span_bytes_copy(main, pool, os, e.key)
+                serialize_pdf_name_bytes(mut out, kbytes)
+                out.push_byte(32u8)
+                serialize_pdf_obj(mut out, main, doc, e.val, depth + 1)?
+                out.push_byte(32u8)
+            }
+            out.push_str(">>")
+        },
+        .Stream { .. } => fail PdfError { message: "unexpected inline stream object in page dictionary" },
+    }
+}
+
+priv fn find_prev_startxref(data: [u8]) -> Option<u64> {
+    let needle = std.bytes.of_str("startxref")
+    let n = data.len()
+    let m = needle.len()
+    if n < m {
+        return .None
+    }
+    let pos = n - m
+    while true {
+        let matched = true
+        for j in 0..m {
+            if data[pos + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let i = pos + m
+            while i < n && (data[i] == 32u8 || data[i] == 9u8 || data[i] == 13u8 || data[i] == 10u8) {
+                i += 1
+            }
+            let start = i
+            while i < n && std.text.is_ascii_digit(data[i]) {
+                i += 1
+            }
+            if i > start {
+                let parsed = std.num.parse_u64_radix(
+                    std.text.from_utf8_slice(data[start..i]) catch { std.Malformed { .. } => return .None },
+                    10u8,
+                ) catch { _err => return .None }
+                return .Some(parsed)
+            }
+        }
+        if pos == 0 {
+            break
+        }
+        pos -= 1
+    }
+    .None
+}
+
+priv fn push_u64_padded(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let s = "$v"
+    let pad = if width > s.len() { width - s.len() } else { 0 }
+    for _ in 0..pad {
+        out.push_byte(48u8)
+    }
+    out.push_str(s)
+}
+
+priv struct UpdatedObj {
+    num: u64,
+    gen: u64,
+    offset: u64,
+}
+
+priv fn append_indirect_obj(
+    mut out: std.bytes.Bytes,
+    num: u64,
+    gen: u64,
+    body: [u8],
+) -> UpdatedObj {
+    let offset = out.len()
+    out.push_u64(num)
+    out.push_byte(32u8)
+    out.push_u64(gen)
+    out.push_str(" obj\n")
+    out.push_bytes(body)
+    out.push_str("\nendobj\n")
+    UpdatedObj { num, gen, offset }
+}
+
+priv fn append_stream_obj(
+    mut out: std.bytes.Bytes,
+    num: u64,
+    gen: u64,
+    stream: [u8],
+) -> UpdatedObj {
+    let body = std.bytes.Bytes.new()
+    body.push_str("<< /Length ")
+    body.push_u64(stream.len())
+    body.push_str(" >>\nstream\n")
+    body.push_bytes(stream)
+    body.push_str("\nendstream")
+    append_indirect_obj(mut out, num, gen, body.view_of())
+}
+
+/// Fills a single PDF template using a pure-Blood incremental update with Base14 fonts.
+pub fn fill_single_pdf(
+    template_bytes: [u8],
+    profile: r10n.settings.PdfProfile,
+    recipient: Map<str, str>,
+) -> Vec<u8> fails { PdfError } {
+    let doc = pdf.parse_doc(template_bytes) catch {
+        e => fail PdfError { message: "failed to parse PDF template: ${pdf.format_pdf_error(e)}" },
+    }
+    let pages = pdf.collect_pages(template_bytes, mut doc) catch {
+        e => fail PdfError { message: "failed to read PDF pages: ${pdf.format_pdf_error(e)}" },
+    }
+    if pages.len() == 0 {
+        fail PdfError { message: "PDF template has no pages" }
+    }
+    let page = pages[0]
+    let page_dict_id = pdf.get_obj(template_bytes, mut doc, page.obj_num) catch {
+        e => fail PdfError { message: "failed to read page 1: ${pdf.format_pdf_error(e)}" },
+    }
+    let .Dict { start: p_start, len: p_len } = pdf.arena_get(doc.arena, page_dict_id) else {
+        fail PdfError { message: "PDF page 1 is not a dictionary" }
+    }
+    let root_ref = match doc.root_ref {
+        .Some(r) => r,
+        .None => fail PdfError { message: "PDF template missing /Root trailer reference" },
+    }
+
+    // Build overlay content stream and collect used Base14 fonts.
+    let font_alias_map: Map<str, str> = Map.new()
+    let font_order: Vec<(str, str)> = []
+    let overlay = std.bytes.Bytes.new()
+    overlay.push_str("q\n")
+
+    profile.fields.for_each { field_name, cfg =>
+        if map_non_empty(recipient, field_name) is .Some(text) {
+            let base_font = resolve_base14_font(profile.font_family, cfg.font_weight)
+            let alias = match font_alias_map.lookup(base_font) {
+                .Some(a) => a,
+                .None => {
+                    let a = "R10nF${font_order.len()}"
+                    font_alias_map.insert(base_font.clone(), a.clone())
+                    font_order.push((a.clone(), base_font.clone()))
+                    a
+                },
+            }
+
+            let base_size = if cfg.font_size > 0.0 { cfg.font_size } else { 12.0 }
+            let font_size = base_size
+            if cfg.max_width > 0.0 {
+                let measured = measure_text_width(text, base_font, base_size)
+                if measured > cfg.max_width {
+                    font_size = round_to_tenth(base_size * cfg.max_width / measured)
+                    if font_size < 6.0 {
+                        font_size = 6.0
+                    }
+                    while measure_text_width(text, base_font, font_size) > cfg.max_width && font_size > 6.0 {
+                        let next_sz = round_to_tenth(font_size - 0.1)
+                        font_size = if next_sz < 6.0 { 6.0 } else { next_sz }
+                    }
+                }
+            } else if text.len() > 20 {
+                let reduction = (text.len() - 20).to_f64() * 0.4
+                let min_sz = base_size * 0.5
+                let shrunk = round_to_int_f64(if base_size - reduction < min_sz { min_sz } else { base_size - reduction })
+                if shrunk > 0.0 {
+                    font_size = shrunk
+                }
+            }
+
+            let x = cfg.x
+            let align = if cfg.alignment.is_empty() { "left" } else { std.text.ascii_lower_str(cfg.alignment) }
+            if align == "center" {
+                x = x - (measure_text_width(text, base_font, font_size) / 2.0)
+            } else if align == "right" {
+                x = x - measure_text_width(text, base_font, font_size)
+            }
+
+            let (r, g, b) = resolve_rgb_color(cfg.color)
+            overlay.push_str("BT\n/")
+            overlay.push_str(alias)
+            overlay.push_byte(32u8)
+            push_pdf_num(mut overlay, font_size)
+            overlay.push_str(" Tf\n")
+            push_pdf_num(mut overlay, r)
+            overlay.push_byte(32u8)
+            push_pdf_num(mut overlay, g)
+            overlay.push_byte(32u8)
+            push_pdf_num(mut overlay, b)
+            overlay.push_str(" rg\n1 0 0 1 ")
+            push_pdf_num(mut overlay, x)
+            overlay.push_byte(32u8)
+            push_pdf_num(mut overlay, cfg.y)
+            overlay.push_str(" Tm\n(")
+            push_pdf_escaped_literal(mut overlay, text)
+            overlay.push_str(") Tj\nET\n")
+        }
+    }
+    overlay.push_str("Q\n")
+
+    // Prepare incremental update buffer preserving original template bytes verbatim.
+    let out = std.bytes.Bytes.with_capacity(template_bytes.len() + overlay.len() + 1024)
+    out.push_bytes(template_bytes)
+    if out.len() > 0 && template_bytes[template_bytes.len() - 1] != 10u8 {
+        out.push_byte(10u8)
+    }
+
+    let next_obj: u64 = doc.declared_size
+    if page.obj_num.to_u64() + 1 > next_obj {
+        next_obj = page.obj_num.to_u64() + 1
+    }
+    if next_obj == 0 {
+        next_obj = 1
+    }
+
+    let updated: Vec<UpdatedObj> = []
+
+    // 1. Emit Base14 Type1 font objects.
+    let font_refs: Vec<(str, u64)> = []
+    for pair in font_order {
+        let (alias, base_font) = pair
+        let fnum = next_obj
+        next_obj += 1
+        let fbody = std.bytes.Bytes.new()
+        fbody.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /")
+        fbody.push_str(base_font)
+        fbody.push_str(" /Encoding /WinAnsiEncoding >>")
+        updated.push(append_indirect_obj(mut out, fnum, 0, fbody.view_of()))
+        font_refs.push((alias.clone(), fnum))
+    }
+
+    // 2. Inspect existing page /Contents and /Resources before re-serializing page dict.
+    let contents_items: Vec<str> = []
+    let existing_contents = pdf.dict_get(template_bytes, doc.arena, doc.objstm_pool.view_of(), page_dict_id, std.bytes.of_str("Contents"))
+    if existing_contents is .Some(cid) {
+        match pdf.arena_get(doc.arena, cid) {
+            .Array { start, len } => {
+                let items = doc.arena.items()
+                for i in 0..len.to_u64() {
+                    let b = std.bytes.Bytes.new()
+                    serialize_pdf_obj(mut b, template_bytes, doc, items[start.to_u64() + i], 0)?
+                    contents_items.push(b.to_str() catch { std.Malformed { .. } => "null" })
+                }
+            },
+            .Ref { num, gen } => {
+                let resolved = pdf.resolve_obj(template_bytes, mut doc, cid) catch {
+                    _err => cid,
+                }
+                match pdf.arena_get(doc.arena, resolved) {
+                    .Array { start, len } => {
+                        let items = doc.arena.items()
+                        for i in 0..len.to_u64() {
+                            let b = std.bytes.Bytes.new()
+                            serialize_pdf_obj(mut b, template_bytes, doc, items[start.to_u64() + i], 0)?
+                            contents_items.push(b.to_str() catch { std.Malformed { .. } => "null" })
+                        }
+                    },
+                    _ => {
+                        contents_items.push("${num} ${gen} R")
+                    },
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let final_overlay = std.bytes.Bytes.new()
+    if contents_items.len() > 0 {
+        let save_num = next_obj
+        next_obj += 1
+        updated.push(append_stream_obj(mut out, save_num, 0, std.bytes.of_str("q\n")))
+        let prefixed: Vec<str> = ["$save_num 0 R"]
+        for c in contents_items {
+            prefixed.push(c.clone())
+        }
+        contents_items = prefixed
+        final_overlay.push_str("Q\n")
+    }
+    final_overlay.push_bytes(overlay.view_of())
+
+    let overlay_num = next_obj
+    next_obj += 1
+    updated.push(append_stream_obj(mut out, overlay_num, 0, final_overlay.view_of()))
+    contents_items.push("$overlay_num 0 R")
+
+    // 3. Build merged /Resources dict preserving existing resources and fonts.
+    let res_opt: Option<pdf.ObjId> = match pdf.dict_get(template_bytes, doc.arena, doc.objstm_pool.view_of(), page_dict_id, std.bytes.of_str("Resources")) {
+        .Some(id) => .Some(id),
+        .None => page.inh_resources,
+    }
+    let res_buf = std.bytes.Bytes.new()
+    res_buf.push_str("<< ")
+    let existing_font_dict: Option<pdf.ObjId> = .None
+    if res_opt is .Some(rid) {
+        let res_resolved = pdf.resolve_obj(template_bytes, mut doc, rid) catch {
+            _err => rid,
+        }
+        if pdf.arena_get(doc.arena, res_resolved) is .Dict { start: rs, len: rl } {
+            let entries = doc.arena.entries()
+            for i in 0..rl.to_u64() {
+                let e = entries[rs.to_u64() + i]
+                if pdf.span_eq(template_bytes, doc.arena.pool(), doc.objstm_pool.view_of(), e.key, std.bytes.of_str("Font")) {
+                    existing_font_dict = .Some(e.val)
+                } else {
+                    let kb = span_bytes_copy(template_bytes, doc.arena.pool(), doc.objstm_pool.view_of(), e.key)
+                    serialize_pdf_name_bytes(mut res_buf, kb)
+                    res_buf.push_byte(32u8)
+                    serialize_pdf_obj(mut res_buf, template_bytes, doc, e.val, 0)?
+                    res_buf.push_byte(32u8)
+                }
+            }
+        }
+    }
+    res_buf.push_str("/Font << ")
+    if existing_font_dict is .Some(fid) {
+        let f_resolved = pdf.resolve_obj(template_bytes, mut doc, fid) catch {
+            _err => fid,
+        }
+        if pdf.arena_get(doc.arena, f_resolved) is .Dict { start: fs, len: fl } {
+            let entries = doc.arena.entries()
+            for i in 0..fl.to_u64() {
+                let e = entries[fs.to_u64() + i]
+                let kb = span_bytes_copy(template_bytes, doc.arena.pool(), doc.objstm_pool.view_of(), e.key)
+                serialize_pdf_name_bytes(mut res_buf, kb)
+                res_buf.push_byte(32u8)
+                serialize_pdf_obj(mut res_buf, template_bytes, doc, e.val, 0)?
+                res_buf.push_byte(32u8)
+            }
+        }
+    }
+    for pair in font_refs {
+        let (alias, fnum) = pair
+        res_buf.push_byte(47u8)
+        res_buf.push_str(alias)
+        res_buf.push_byte(32u8)
+        res_buf.push_u64(fnum)
+        res_buf.push_str(" 0 R ")
+    }
+    res_buf.push_str(">> >>")
+
+    // 4. Emit updated page 1 dictionary object.
+    let page_body = std.bytes.Bytes.new()
+    page_body.push_str("<< ")
+    let entries = doc.arena.entries()
+    for i in 0..p_len.to_u64() {
+        let e = entries[p_start.to_u64() + i]
+        let is_res = pdf.span_eq(template_bytes, doc.arena.pool(), doc.objstm_pool.view_of(), e.key, std.bytes.of_str("Resources"))
+        let is_cnt = pdf.span_eq(template_bytes, doc.arena.pool(), doc.objstm_pool.view_of(), e.key, std.bytes.of_str("Contents"))
+        if is_res || is_cnt {
+            continue
+        }
+        let kb = span_bytes_copy(template_bytes, doc.arena.pool(), doc.objstm_pool.view_of(), e.key)
+        serialize_pdf_name_bytes(mut page_body, kb)
+        page_body.push_byte(32u8)
+        serialize_pdf_obj(mut page_body, template_bytes, doc, e.val, 0)?
+        page_body.push_byte(32u8)
+    }
+    page_body.push_str("/Resources ")
+    page_body.push_bytes(res_buf.view_of())
+    page_body.push_str(" /Contents [ ")
+    for item in contents_items {
+        page_body.push_str(item)
+        page_body.push_byte(32u8)
+    }
+    page_body.push_str("] >>")
+    updated.push(append_indirect_obj(mut out, page.obj_num.to_u64(), page.gen.to_u64(), page_body.view_of()))
+
+    // Sort updated entries by object number so xref subsections are valid.
+    updated.sort_by { a, b =>
+        if a.num < b.num {
+            .Less
+        } else if a.num > b.num {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let prev_xref = find_prev_startxref(template_bytes)
+    let xref_offset = out.len()
+
+    if doc.has_xref_stream {
+        let xref_num = next_obj
+        next_obj += 1
+        updated.push(UpdatedObj { num: xref_num, gen: 0, offset: xref_offset })
+        updated.sort_by { a, b =>
+            if a.num < b.num { .Less } else if a.num > b.num { .Greater } else { .Equal }
+        }
+        let idx_buf = std.bytes.Bytes.new()
+        let data_buf = std.bytes.Bytes.new()
+        let ui: u64 = 0
+        while ui < updated.len() {
+            let start_num = updated[ui].num
+            let count: u64 = 0
+            while ui < updated.len() && updated[ui].num == start_num + count {
+                let u = updated[ui]
+                data_buf.push_byte(1u8)
+                data_buf.push_u32_be(u.offset.to_u32())
+                data_buf.push_u16_be(u.gen.to_u16())
+                count += 1
+                ui += 1
+            }
+            if idx_buf.len() > 0 {
+                idx_buf.push_byte(32u8)
+            }
+            idx_buf.push_u64(start_num)
+            idx_buf.push_byte(32u8)
+            idx_buf.push_u64(count)
+        }
+        out.push_u64(xref_num)
+        out.push_str(" 0 obj\n<< /Type /XRef /Size ")
+        out.push_u64(next_obj)
+        out.push_str(" /Root ")
+        out.push_u64(root_ref.0.to_u64())
+        out.push_byte(32u8)
+        out.push_u64(root_ref.1.to_u64())
+        out.push_str(" R")
+        if doc.info_ref is .Some((inum, igen)) {
+            out.push_str(" /Info ")
+            out.push_u64(inum.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(igen.to_u64())
+            out.push_str(" R")
+        }
+        if prev_xref is .Some(pv) {
+            out.push_str(" /Prev ")
+            out.push_u64(pv)
+        }
+        out.push_str(" /W [1 4 2] /Index [")
+        out.push_bytes(idx_buf.view_of())
+        out.push_str("] /Length ")
+        out.push_u64(data_buf.len())
+        out.push_str(" >>\nstream\n")
+        out.push_bytes(data_buf.view_of())
+        out.push_str("\nendstream\nendobj\nstartxref\n")
+        out.push_u64(xref_offset)
+        out.push_str("\n%%EOF\n")
+    } else {
+        out.push_str("xref\n")
+        let ui: u64 = 0
+        while ui < updated.len() {
+            let start_num = updated[ui].num
+            let end_ui = ui
+            let count: u64 = 0
+            while end_ui < updated.len() && updated[end_ui].num == start_num + count {
+                count += 1
+                end_ui += 1
+            }
+            out.push_u64(start_num)
+            out.push_byte(32u8)
+            out.push_u64(count)
+            out.push_byte(10u8)
+            for k in ui..end_ui {
+                let u = updated[k]
+                push_u64_padded(mut out, u.offset, 10)
+                out.push_byte(32u8)
+                push_u64_padded(mut out, u.gen, 5)
+                out.push_str(" n \n")
+            }
+            ui = end_ui
+        }
+        out.push_str("trailer\n<< /Size ")
+        out.push_u64(next_obj)
+        out.push_str(" /Root ")
+        out.push_u64(root_ref.0.to_u64())
+        out.push_byte(32u8)
+        out.push_u64(root_ref.1.to_u64())
+        out.push_str(" R")
+        if doc.info_ref is .Some((inum, igen)) {
+            out.push_str(" /Info ")
+            out.push_u64(inum.to_u64())
+            out.push_byte(32u8)
+            out.push_u64(igen.to_u64())
+            out.push_str(" R")
+        }
+        if prev_xref is .Some(pv) {
+            out.push_str(" /Prev ")
+            out.push_u64(pv)
+        }
+        out.push_str(" >>\nstartxref\n")
+        out.push_u64(xref_offset)
+        out.push_str("\n%%EOF\n")
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sanitize_filename_part(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_digit(b) || std.text.is_ascii_upper(b) || std.text.is_ascii_lower(b) || b == 32u8 || b == 45u8 || b == 95u8 {
+            out.push_byte(b)
+        }
+    }
+    let cleaned = out.to_str() catch { std.Malformed { .. } => "recipient" }
+    std.text.trim_end(cleaned).replace(" ", "_")
+}
+
+priv fn build_summary_json(
+    success: bool,
+    status: str,
+    total: u64,
+    generated: u64,
+    failed: u64,
+    errors: Vec<str>,
+    output_directory: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"success\":")
+    out.push_str(if success { "true" } else { "false" })
+    out.push_str(",\"status\":")
+    std.json.push_str(mut out, status)
+    out.push_str(",\"total\":")
+    out.push_u64(total)
+    out.push_str(",\"generated\":")
+    out.push_u64(generated)
+    out.push_str(",\"failed\":")
+    out.push_u64(failed)
+    out.push_str(",\"errors\":[")
+    for i in 0..errors.len() {
+        if i > 0 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, errors[i])
+    }
+    out.push_str("],\"output_directory\":")
+    std.json.push_str(mut out, output_directory)
+    out.push_byte(125u8)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Executes the `fill-pdfs` automation using the selected PDF profile from `doc`.
+pub fn run(
+    payload: Map<str, r10n.registry.FieldValue>,
+    doc: r10n.settings.Document,
+) -> r10n.registry.AutomationResult needs { std.sys.Fs, r10n.events.EventSink } fails { std.sys.IoError, PdfError, r10n.registry.ValidationError } {
+    let recipients_file = r10n.registry.get_str(payload, "recipients_file", "").trim()
+    if recipients_file.is_empty() {
+        fail r10n.registry.ValidationError { message: "recipients_file is required" }
+    }
+    let req_profile = r10n.registry.get_str(payload, "config_profile", "")
+    let profile_name = r10n.settings.resolve_profile_name(req_profile, doc.active_pdf_profile)
+    if profile_name.is_empty() {
+        fail PdfError { message: "no PDF profile configured; create one with r10n configure" }
+    }
+    let .Some(profile) = doc.pdf_profiles.lookup(profile_name) else {
+        fail PdfError { message: "PDF profile \"${profile_name}\" not found" }
+    }
+    if profile.template_pdf.trim().is_empty() || profile.output_directory.trim().is_empty() || profile.fields.len() == 0 {
+        fail PdfError { message: "PDF profile \"${profile_name}\" needs a template, output directory, and at least one field" }
+    }
+
+    let recipients = load_recipients(recipients_file)?
+    let total = recipients.len()
+    if total == 0 {
+        let raw_json = build_summary_json(true, "succeeded", 0, 0, 0, [], profile.output_directory)
+        return r10n.registry.AutomationResult {
+            success: true,
+            status: "succeeded",
+            summary: [("total", "0"), ("generated", "0"), ("failed", "0"), ("output_directory", profile.output_directory.clone())],
+            artifacts: [],
+            raw_json,
+        }
+    }
+
+    if !std.sys.Fs.exists(profile.template_pdf)? {
+        fail std.sys.IoError { kind: .NotFound, path: profile.template_pdf.clone() }
+    }
+    let template_bytes = std.sys.Fs.read(profile.template_pdf)?
+    std.sys.Fs.make_dir_all(profile.output_directory)?
+
+    let generated: u64 = 0
+    let failed: u64 = 0
+    let errors: Vec<str> = []
+    let artifacts: Vec<str> = []
+    let used_names: Map<str, u64> = Map.new()
+
+    for i in 0..total {
+        let recipient = recipients[i]
+        let name = map_non_empty(recipient, "name") ?? "recipient"
+        let safe_name = sanitize_filename_part(name)
+        if safe_name.is_empty() {
+            safe_name = "recipient"
+        }
+        let pos = first_non_empty(recipient, ["position", "role"]) ?? ""
+        let base = if pos.is_empty() {
+            safe_name
+        } else {
+            "${safe_name}_${sanitize_filename_part(pos)}"
+        }
+        let candidate = "${base}_certificate.pdf"
+        let out_path = std.path.join(profile.output_directory, candidate)
+        let idx = used_names.lookup(candidate) ?? 0
+        while (std.sys.Fs.exists(out_path) catch { _err => false }) {
+            idx += 1
+            candidate = "${base}_certificate_${idx}.pdf"
+            out_path = std.path.join(profile.output_directory, candidate)
+        }
+        used_names.insert(candidate, idx)
+
+        let filled_opt: Option<Vec<u8>> = try {
+            .Some(fill_single_pdf(template_bytes, profile, recipient)?)
+        } catch {
+            PdfError { message } => {
+                let err_msg = "Failed to generate certificate for $name: $message"
+                errors.push(err_msg.clone())
+                r10n.events.EventSink.emit(.Log { level: "error", message: err_msg })
+                failed += 1
+                .None
+            },
+        }
+        if filled_opt is .Some(pdf_bytes) {
+            std.sys.Fs.write(out_path, pdf_bytes)?
+            generated += 1
+            artifacts.push(out_path.clone())
+            r10n.events.EventSink.emit(.Artifact { path: out_path.clone() })
+        }
+        r10n.events.EventSink.emit(.Progress {
+            current: i + 1,
+            total,
+            has_total: true,
+            message: "Processed ${i + 1}/$total certificates",
+            stage: "fill-pdfs",
+        })
+    }
+
+    let success = generated == total && failed == 0
+    let status = if success {
+        "succeeded"
+    } else if generated > 0 {
+        "partial"
+    } else {
+        "failed"
+    }
+    let summary: Vec<(str, str)> = [
+        ("total", "$total"),
+        ("generated", "$generated"),
+        ("failed", "$failed"),
+        ("output_directory", profile.output_directory.clone()),
+    ]
+    let raw_json = build_summary_json(success, status, total, generated, failed, errors, profile.output_directory)
+    r10n.registry.AutomationResult {
+        success,
+        status,
+        summary,
+        artifacts,
+        raw_json,
+    }
+}
