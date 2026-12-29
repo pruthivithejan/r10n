@@ -1,0 +1,436 @@
+namespace r10n.tui
+
+/// Sentinel returned by `prompt_path_accessible` when the user enters `b` to go back.
+pub const PATH_BACK: str = "__r10n_back__"
+
+/// One row inside the directory/file path picker.
+pub struct PathEntry {
+    pub label: str,
+    pub full_path: str,
+    pub is_dir: bool,
+    pub is_special: bool,
+}
+
+/// Interactive state for the file/directory picker.
+pub struct PathPickerState {
+    pub current_dir: str,
+    pub entries: Vec<PathEntry>,
+    pub selected: u64,
+    pub show_hidden: bool,
+    pub widget: r10n.registry.WidgetKind,
+    pub extensions: Vec<str>,
+    pub allow_skip: bool,
+    pub default_val: str,
+    pub issue: str = "",
+}
+
+/// Messages emitted by the path picker view.
+@derive(Copy, Eq)
+pub enum PathMsg {
+    MoveUp,
+    MoveDown,
+    Choose(u64),
+    Parent,
+    ToggleHidden,
+    Skip,
+    Cancel,
+    Noop,
+}
+
+/// Returns the parent directory of `path`, or `path` itself at filesystem root.
+pub fn parent_dir(path: str) -> str {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed == "." {
+        return "."
+    }
+    if trimmed == "/" {
+        return "/"
+    }
+    let norm = std.path.normalize(trimmed)
+    if norm == "/" {
+        return "/"
+    }
+    try {
+        let p = std.path.parent(norm)?
+        if p.is_empty() { "/" } else { p }
+    } catch {
+        std.NotFound { .. } => norm,
+    }
+}
+
+priv fn accepts_file(path: str, widget: r10n.registry.WidgetKind, extensions: Vec<str>) -> bool {
+    if widget == .Directory {
+        return false
+    }
+    if extensions.len() == 0 {
+        return true
+    }
+    let ext = lower_ext(path)
+    for i in 0..extensions.len() {
+        let want = std.text.ascii_lower_str(extensions[i])
+        if ext == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true when `path` exists and matches the requested widget/extension constraints.
+pub fn validate_existing_path(
+    path: str,
+    widget: r10n.registry.WidgetKind,
+    extensions: Vec<str>,
+    allow_skip: bool,
+    default_val: str,
+    allow_missing_default: bool,
+) -> str needs { std.sys.Fs } {
+    if path.is_empty() && allow_skip {
+        return ""
+    }
+    if !path.is_empty() && allow_missing_default && path == default_val {
+        return ""
+    }
+    if path.is_empty() {
+        return "Choose an existing path."
+    }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { .. } => return "The selected path is unavailable.",
+    }
+    if st.kind == .Dir && widget != .File {
+        return ""
+    }
+    if st.kind == .File && accepts_file(path, widget, extensions) {
+        return ""
+    }
+    "The selected path has the wrong type."
+}
+
+priv fn sort_entries(mut list: Vec<PathEntry>) {
+    let n = list.len()
+    if n <= 1 {
+        return
+    }
+    for i in 1..n {
+        let cur = list[i].clone()
+        let j = i
+        while j > 0 && std.text.ascii_lower_str(list[j - 1].label) > std.text.ascii_lower_str(cur.label) {
+            list[j] = list[j - 1].clone()
+            j -= 1
+        }
+        list[j] = cur
+    }
+}
+
+/// Loads sorted directory entries matching the widget and extension filters.
+pub fn load_dir_entries(
+    dir: str,
+    widget: r10n.registry.WidgetKind,
+    extensions: Vec<str>,
+    show_hidden: bool,
+    allow_skip: bool,
+    default_val: str,
+) -> Vec<PathEntry> needs { std.sys.Fs } {
+    let out: Vec<PathEntry> = []
+    if allow_skip {
+        out.push(PathEntry {
+            label: "Skip this input",
+            full_path: "",
+            is_dir: false,
+            is_special: true,
+        })
+    }
+    if !default_val.is_empty() {
+        out.push(PathEntry {
+            label: "Use default · ${sanitize_path_label(default_val)}",
+            full_path: default_val.clone(),
+            is_dir: false,
+            is_special: true,
+        })
+    }
+    let base_dir = if dir.is_empty() { "." } else { dir.clone() }
+    if widget != .File {
+        out.push(PathEntry {
+            label: "Use this folder",
+            full_path: base_dir.clone(),
+            is_dir: false,
+            is_special: true,
+        })
+    }
+    let parent = parent_dir(base_dir)
+    if parent != base_dir {
+        out.push(PathEntry {
+            label: "../  Parent folder",
+            full_path: parent,
+            is_dir: true,
+            is_special: true,
+        })
+    }
+    let listed = try {
+        std.sys.Fs.list(base_dir)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    let files: Vec<PathEntry> = []
+    let dirs: Vec<PathEntry> = []
+    for i in 0..listed.len() {
+        let entry = listed[i]
+        let name = entry.name
+        if !show_hidden && (entry.hidden || name.starts_with(".")) {
+            continue
+        }
+        let full = std.path.join(base_dir, name)
+        let is_dir = entry.kind == .Dir
+        let is_file = entry.kind == .File
+        if entry.kind == .Symlink {
+            let resolved = try {
+                let st = std.sys.Fs.stat(full)?
+                (st.kind == .Dir, st.kind == .File)
+            } catch {
+                std.sys.IoError { .. } => (false, false),
+            }
+            is_dir = resolved.0
+            is_file = resolved.1
+        }
+        if is_dir {
+            dirs.push(PathEntry {
+                label: "${sanitize_path_label(name)}/",
+                full_path: full,
+                is_dir: true,
+                is_special: false,
+            })
+        } else if is_file && accepts_file(full, widget, extensions) {
+            files.push(PathEntry {
+                label: sanitize_path_label(name),
+                full_path: full,
+                is_dir: false,
+                is_special: false,
+            })
+        }
+    }
+    sort_entries(mut files)
+    sort_entries(mut dirs)
+    for i in 0..files.len() {
+        out.push(files[i].clone())
+    }
+    for i in 0..dirs.len() {
+        out.push(dirs[i].clone())
+    }
+    out
+}
+
+/// Creates a `PathPickerState` loaded at `dir`.
+pub fn new_path_picker(
+    dir: str,
+    widget: r10n.registry.WidgetKind,
+    extensions: Vec<str>,
+    allow_skip: bool,
+    default_val: str,
+) -> PathPickerState needs { std.sys.Fs } {
+    let base_dir = if dir.is_empty() { "." } else { dir.clone() }
+    let entries = load_dir_entries(base_dir, widget, extensions, false, allow_skip, default_val)
+    PathPickerState {
+        current_dir: base_dir,
+        entries,
+        selected: 0,
+        show_hidden: false,
+        widget,
+        extensions: extensions.clone(),
+        allow_skip,
+        default_val: default_val.clone(),
+        issue: "",
+    }
+}
+
+/// Reloads entries in `s` preserving current directory and hidden-file setting.
+pub fn reload_path_picker(mut s: PathPickerState) needs { std.sys.Fs } {
+    s.entries = load_dir_entries(
+        s.current_dir,
+        s.widget,
+        s.extensions,
+        s.show_hidden,
+        s.allow_skip,
+        s.default_val,
+    )
+    if s.entries.len() == 0 {
+        s.selected = 0
+    } else if s.selected >= s.entries.len() {
+        s.selected = s.entries.len() - 1
+    }
+}
+
+/// Applies a `PathMsg` to `s`. Returns `.Some(chosen_path)` when a selection completes.
+pub fn update_path_picker(mut s: PathPickerState, msg: PathMsg) -> Option<str> needs { std.sys.Fs } {
+    match msg {
+        .MoveUp => {
+            if s.selected > 0 {
+                s.selected -= 1
+            }
+            .None
+        },
+        .MoveDown => {
+            if s.entries.len() > 0 && s.selected + 1 < s.entries.len() {
+                s.selected += 1
+            }
+            .None
+        },
+        .Parent => {
+            let p = parent_dir(s.current_dir)
+            if p != s.current_dir {
+                s.current_dir = p
+                s.selected = 0
+                s.issue = ""
+                reload_path_picker(mut s)
+            }
+            .None
+        },
+        .ToggleHidden => {
+            s.show_hidden = !s.show_hidden
+            s.issue = ""
+            reload_path_picker(mut s)
+            .None
+        },
+        .Skip => {
+            if s.allow_skip {
+                .Some("")
+            } else {
+                .None
+            }
+        },
+        .Choose(idx) => {
+            if idx >= s.entries.len() {
+                return .None
+            }
+            let entry = s.entries[idx]
+            if entry.is_dir {
+                s.current_dir = entry.full_path.clone()
+                s.selected = 0
+                s.issue = ""
+                reload_path_picker(mut s)
+                .None
+            } else {
+                .Some(entry.full_path.clone())
+            }
+        },
+        .Cancel | .Noop => .None,
+    }
+}
+
+/// Draws the path picker list inside `v`.
+pub fn draw_path_picker(s: PathPickerState, mut v: tui.View<PathMsg>) {
+    let th = v.theme()
+    let fg = th.text.foreground
+    let chrome = th.quiet.foreground
+    let accent = th.accent.foreground
+    let focus = palette_focus()
+    let max_rows: u64 = 12
+    let total = s.entries.len()
+    let start: u64 = if s.selected >= max_rows { s.selected + 1 - max_rows } else { 0 }
+    let end = if start + max_rows < total { start + max_rows } else { total }
+    v.col(width: .Fill, gap: 0) { mut v =>
+        if s.extensions.len() > 0 {
+            let exts = std.text.join(s.extensions, ", ")
+            v.text_untrusted("Formats · $exts", foreground: chrome)
+        }
+        v.text_untrusted(sanitize_path_label(s.current_dir), foreground: chrome, cut: .Left)
+        for i in start..end {
+            let entry = s.entries[i]
+            let is_sel = i == s.selected
+            let prefix = if is_sel { "❯ " } else { "  " }
+            let row_fg = if is_sel { focus } else if entry.is_dir { accent } else { fg }
+            v.row(width: .Fill) { mut v =>
+                v.text_untrusted("$prefix${entry.label}", foreground: row_fg, bold: is_sel)
+                v.on_click(PathMsg.Choose(i))
+            }
+        }
+        if total == 0 {
+            v.text("No matching entries here.", foreground: chrome)
+        }
+        if !s.issue.is_empty() {
+            v.text_untrusted(s.issue, foreground: th.danger.foreground)
+        }
+        let hidden_hint = if s.show_hidden { ". hide dotfiles" } else { ". hidden" }
+        v.text("↑/↓ move · Enter choose · ← parent · $hidden_hint", foreground: chrome)
+    }
+}
+
+/// Accessible linear numbered prompt for selecting a file or directory.
+/// Returns `.Some(path)` on selection (`""` if skipped), `.Some(PATH_BACK)` on `b`, or `.None` on `q`/EOF.
+pub fn prompt_path_accessible(
+    title: str,
+    description: str,
+    start_dir: str,
+    widget: r10n.registry.WidgetKind,
+    extensions: Vec<str>,
+    allow_skip: bool,
+    default_val: str,
+    allow_missing_default: bool,
+    mut reader: LineReader,
+) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let picker = new_path_picker(start_dir, widget, extensions, allow_skip, default_val)
+    write_err("${r10n.events.safe_text(title)}\n")
+    if !description.is_empty() {
+        write_err("${r10n.events.safe_text(description)}\n")
+    }
+    if extensions.len() > 0 {
+        let exts = std.text.join(extensions, ", ")
+        write_err("Formats · ${r10n.events.safe_text(exts)}\n")
+    }
+    loop {
+        write_err("${sanitize_path_label(picker.current_dir)}\n")
+        if !picker.issue.is_empty() {
+            write_err("${r10n.events.safe_text(picker.issue)}\n")
+        }
+        for i in 0..picker.entries.len() {
+            write_err("${i + 1}. ${picker.entries[i].label}\n")
+        }
+        let line_opt = prompt_line_with(
+            mut reader,
+            "Choose a number, . for hidden files, b for previous step, or q to cancel: ",
+        )
+        let .Some(raw) = line_opt else { return .None }
+        let input = raw.trim()
+        match input {
+            "q" => return .None,
+            "b" => return .Some(PATH_BACK),
+            "." => {
+                picker.show_hidden = !picker.show_hidden
+                picker.issue = ""
+                reload_path_picker(mut picker)
+            },
+            _ => {
+                let parsed = try {
+                    std.num.parse_u64(input)?
+                } catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow { .. } => 0u64,
+                }
+                if parsed < 1 || parsed > picker.entries.len() {
+                    write_err("Choose a number from the list.\n")
+                } else {
+                    let chosen = picker.entries[parsed - 1]
+                    if chosen.is_dir {
+                        picker.current_dir = chosen.full_path.clone()
+                        picker.issue = ""
+                        reload_path_picker(mut picker)
+                    } else {
+                        let err = validate_existing_path(
+                            chosen.full_path,
+                            widget,
+                            extensions,
+                            allow_skip,
+                            default_val,
+                            allow_missing_default,
+                        )
+                        if !err.is_empty() {
+                            picker.issue = err
+                        } else {
+                            return .Some(chosen.full_path.clone())
+                        }
+                    }
+                }
+            },
+        }
+    }
+}

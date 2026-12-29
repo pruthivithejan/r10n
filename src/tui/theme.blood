@@ -1,0 +1,449 @@
+namespace r10n.tui
+
+/// Display preferences resolved for a single invocation.
+@derive(Copy, Eq)
+pub struct Prefs {
+    pub accessible: bool = false,
+    pub reduced_motion: bool = false,
+    pub palette: r10n.brand.Palette = .Dark,
+}
+
+/// Resolves display preferences with precedence:
+/// `config.json` (`doc`) -> env (`R10N_ACCESSIBLE`, `R10N_NO_MOTION`, `R10N_THEME`) -> CLI flags OR-ed in.
+pub fn resolve_prefs(
+    doc: r10n.settings.Document,
+    cli_accessible: bool,
+    cli_no_motion: bool,
+) -> Prefs needs { std.sys.Env } {
+    let accessible = doc.accessible
+    let reduced_motion = doc.reduced_motion
+    let palette = if doc.theme.trim().is_empty() {
+        r10n.brand.Palette.Dark
+    } else {
+        r10n.brand.parse_palette(doc.theme)
+    }
+    if std.sys.Env.var("R10N_ACCESSIBLE") is .Some(v) {
+        if !v.is_empty() {
+            accessible = v == "1"
+        }
+    }
+    if std.sys.Env.var("R10N_NO_MOTION") is .Some(v) {
+        if !v.is_empty() {
+            reduced_motion = v == "1"
+        }
+    }
+    if std.sys.Env.var("R10N_THEME") is .Some(v) {
+        if !v.trim().is_empty() {
+            palette = r10n.brand.parse_palette(v)
+        }
+    }
+    Prefs {
+        accessible: accessible || cli_accessible,
+        reduced_motion: reduced_motion || cli_no_motion,
+        palette,
+    }
+}
+
+/// Returns true when both stdin (fd 0) and stderr (fd 2) are attached to a terminal.
+pub fn is_interactive() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(2i32)
+}
+
+priv fn hex_nibble(b: u8) -> u32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u32()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_u32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_u32()
+    } else {
+        0u32
+    }
+}
+
+/// Parses a `#RRGGBB` or `RRGGBB` hex color into a `ui.tokens.PackedColor`.
+pub fn parse_hex_color(hex: str) -> ui.tokens.PackedColor {
+    let start: u64 = if hex.starts_with("#") { 1 } else { 0 }
+    if hex.len() < start + 6 {
+        return ui.tokens.PackedColor.default()
+    }
+    let r = (hex_nibble(hex.byte(start)) << 4) | hex_nibble(hex.byte(start + 1))
+    let g = (hex_nibble(hex.byte(start + 2)) << 4) | hex_nibble(hex.byte(start + 3))
+    let b = (hex_nibble(hex.byte(start + 4)) << 4) | hex_nibble(hex.byte(start + 5))
+    ui.tokens.PackedColor.rgb(r.to_u8(), g.to_u8(), b.to_u8())
+}
+
+/// Primary neon foreground (`#12F7D6`).
+pub fn color_neon() -> ui.tokens.PackedColor { parse_hex_color(r10n.brand.NEON) }
+
+/// Supporting electric-cyan accent (`#00D1FF`).
+pub fn color_secondary() -> ui.tokens.PackedColor { parse_hex_color(r10n.brand.SECONDARY) }
+
+/// Focus and active-control accent (`#007BFF`).
+pub fn color_electric_blue() -> ui.tokens.PackedColor { parse_hex_color(r10n.brand.ELECTRIC_BLUE) }
+
+/// Dark theme surface background (`#0B1320`).
+pub fn color_dark_bg() -> ui.tokens.PackedColor { parse_hex_color(r10n.brand.DARK_BG) }
+
+/// Light theme surface background / dark theme body foreground (`#F8FAFF`).
+pub fn color_light_fg() -> ui.tokens.PackedColor { parse_hex_color(r10n.brand.LIGHT_FG) }
+
+/// Contrast-safe text/link accent for light terminals (`#0058B8`).
+pub fn color_light_accent() -> ui.tokens.PackedColor { parse_hex_color(r10n.brand.LIGHT_ACCENT) }
+
+/// Neutral panel surface for unselected controls on light terminals (`#E4E8EE`).
+pub fn color_light_panel() -> ui.tokens.PackedColor { parse_hex_color(r10n.brand.LIGHT_PANEL) }
+
+/// Neutral panel surface for unselected controls on dark terminals (`#252C3A`).
+pub fn color_dark_panel() -> ui.tokens.PackedColor { parse_hex_color(r10n.brand.DARK_PANEL) }
+
+/// Low-emphasis chrome/instruction text on light terminals (`#5C6673`).
+pub fn color_light_chrome() -> ui.tokens.PackedColor { parse_hex_color(r10n.brand.LIGHT_CHROME) }
+
+/// Low-emphasis chrome/instruction text on dark terminals (`#8B96A5`).
+pub fn color_dark_chrome() -> ui.tokens.PackedColor { parse_hex_color(r10n.brand.DARK_CHROME) }
+
+/// Primary accent color for `p`.
+pub fn palette_accent(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
+    parse_hex_color(r10n.brand.accent(p))
+}
+
+/// Body text color for `p`.
+pub fn palette_fg(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
+    parse_hex_color(r10n.brand.foreground(p))
+}
+
+/// Supporting muted accent color for `p`.
+pub fn palette_muted(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
+    parse_hex_color(r10n.brand.muted(p))
+}
+
+/// Neutral panel surface color for `p`.
+pub fn palette_panel(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
+    parse_hex_color(r10n.brand.panel(p))
+}
+
+/// Low-emphasis chrome/instruction text color for `p`.
+pub fn palette_chrome(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
+    parse_hex_color(r10n.brand.chrome(p))
+}
+
+/// Surface background color for `p`.
+pub fn palette_surface(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
+    parse_hex_color(r10n.brand.surface(p))
+}
+
+/// Text color rendered on top of an accent-filled control for `p`.
+pub fn palette_on_accent(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
+    parse_hex_color(r10n.brand.on_accent(p))
+}
+
+/// Shared high-visibility focus accent (`#007BFF`).
+pub fn palette_focus() -> ui.tokens.PackedColor {
+    parse_hex_color(r10n.brand.focus_accent())
+}
+
+/// Converts a `r10n.brand.Palette` to `ui.tokens.Theme`.
+pub fn palette_to_ui_theme(p: r10n.brand.Palette) -> ui.tokens.Theme {
+    match p {
+        .Light => .Light,
+        .Dark | .System => .Dark,
+    }
+}
+
+/// Builds a `tui.Theme` tinted with the r10n brand palette colors.
+pub fn r10n_tui_theme(p: r10n.brand.Palette, depth: std.sys.ColorDepth) -> tui.Theme {
+    let base = tui.Theme.from(palette_to_ui_theme(p), depth)
+    let accent = palette_accent(p)
+    let fg = palette_fg(p)
+    let chrome = palette_chrome(p)
+    let panel = palette_panel(p)
+    let surface = palette_surface(p)
+    tui.Theme {
+        sunken: surface,
+        base: surface,
+        raised: panel,
+        overlay: surface,
+        selected: accent,
+        text: tui.InkPen { foreground: fg, attributes: 0u16 },
+        title: tui.InkPen { foreground: fg, attributes: ui.tokens.ATTR_BOLD },
+        quiet: tui.InkPen { foreground: chrome, attributes: 0u16 },
+        faint: tui.InkPen { foreground: chrome, attributes: 0u16 },
+        accent: tui.InkPen { foreground: accent, attributes: 0u16 },
+        link: tui.InkPen { foreground: palette_muted(p), attributes: ui.tokens.ATTR_UNDERLINE },
+        ok: base.ok,
+        warn: base.warn,
+        danger: base.danger,
+        border: chrome,
+        border_focus: palette_focus(),
+        depth,
+        mode: palette_to_ui_theme(p),
+    }
+}
+
+/// Builds the repeating `\__\ ` hatched decoration truncated to exactly `width` cells (no ellipsis).
+pub fn hatch_line(width: u64, row: u64) -> str {
+    if width == 0 {
+        return ""
+    }
+    let unit = "\\__\\ "
+    let unit_len = unit.len()
+    let offset = row % unit_len
+    let buf = ""
+    for _i in 0..offset {
+        buf.push(" ")
+    }
+    while buf.len() < width {
+        buf.push(unit)
+    }
+    buf[0..width].clone()
+}
+
+/// Shortens `path` by replacing a leading `home` prefix with `~`.
+pub fn shorten_home(path: str, home: str) -> str {
+    if home.is_empty() || path.is_empty() {
+        return path.clone()
+    }
+    if path == home {
+        return "~"
+    }
+    let prefix = if home.ends_with("/") { home.clone() } else { "${home}/" }
+    if path.starts_with(prefix) {
+        let rest = path[home.len()..path.len()].clone()
+        return "~$rest"
+    }
+    path.clone()
+}
+
+/// Returns the current working directory with `HOME` shortened to `~`.
+pub fn current_location() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("PWD") ?? ""
+    if dir.is_empty() {
+        return ""
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    shorten_home(dir, home)
+}
+
+/// Sanitizes a path or display label by escaping `\n`, `\r`, `\t` and stripping terminal escapes.
+pub fn sanitize_path_label(path: str) -> str {
+    let s = path.replace("\n", "\\n")
+    let s = s.replace("\r", "\\r")
+    let s = s.replace("\t", "\\t")
+    r10n.events.safe_text(s)
+}
+
+/// Returns the 5 framed wordmark lines shared by the launcher header and exit banner.
+pub fn brand_logo_lines(content_width: u64) -> Vec<str> {
+    let rows = r10n.brand.logo_rows()
+    let logo_w: u64 = 0
+    for i in 0..rows.len() {
+        let rw = ui.tokens.str_width_with(rows[i], .Unicode)
+        if rw > logo_w {
+            logo_w = rw
+        }
+    }
+    let side_w: u64 = 6
+    if content_width < logo_w + side_w * 2 + 3 {
+        return []
+    }
+    let right_w = content_width - side_w * 2 - logo_w - 2
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        let line = rows[i]
+        let lw = ui.tokens.str_width_with(line, .Unicode)
+        let pad_left = if logo_w > lw { (logo_w - lw) / 2 } else { 0 }
+        let pad_right = if logo_w > lw + pad_left { logo_w - lw - pad_left } else { 0 }
+        let centered = ""
+        for _l in 0..pad_left { centered.push(" ") }
+        centered.push(line)
+        for _r in 0..pad_right { centered.push(" ") }
+        let left_h = hatch_line(side_w, i)
+        let right_h = hatch_line(right_w, i)
+        out.push("$left_h $centered $right_h")
+    }
+    out
+}
+
+/// Draws the hatched `r10n  \__\  v<version>` header bar and cwd decoration line.
+pub fn draw_hatched_header<M>(
+    mut v: tui.View<M>,
+    version_str: str,
+    cwd: str,
+    palette: r10n.brand.Palette,
+) {
+    let vw = v.width().to_u64()
+    let content_w = if vw > 2 { vw - 2 } else { 1 }
+    let fg = palette_fg(palette)
+    let chrome = palette_chrome(palette)
+    let accent = palette_accent(palette)
+    let ver_label = if version_str.starts_with("v") {
+        version_str.clone()
+    } else {
+        "v$version_str"
+    }
+    let name = "r10n"
+    let used = name.len() + ver_label.len() + 2
+    v.col(width: .Fill, padding: .x(1)) { mut v =>
+        if content_w > used + 1 {
+            let gap = content_w - used
+            let h_top = hatch_line(gap, 0)
+            v.row(width: .Fill, gap: 1) { mut v =>
+                v.text(name, foreground: fg, bold: true)
+                v.text(h_top, foreground: accent)
+                v.text(ver_label, foreground: chrome)
+            }
+        } else {
+            v.row(width: .Fill, gap: 1) { mut v =>
+                v.text(name, foreground: fg, bold: true)
+                v.text(ver_label, foreground: chrome)
+            }
+        }
+        if !cwd.is_empty() {
+            let max_loc = if content_w > 8 { content_w - 8 } else { 1 }
+            let loc = ui.tokens.fit(sanitize_path_label(cwd), max_loc, .Right)
+            let loc_w = ui.tokens.str_width_with(loc, .Unicode)
+            let fill = if content_w > loc_w + 1 { content_w - loc_w - 1 } else { 1 }
+            let h_loc = hatch_line(fill, 0)
+            v.row(width: .Fill, gap: 1) { mut v =>
+                v.text_untrusted(loc, foreground: chrome)
+                v.text(h_loc, foreground: accent)
+            }
+        }
+    }
+}
+
+/// Writes `s` to stdout on a best-effort basis.
+pub fn write_out(s: str) needs { std.sys.Stdio } {
+    if s.is_empty() {
+        return
+    }
+    let _ok = try {
+        std.sys.Stdio.write_out_or_broken_pipe(s)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Writes `s` to stderr on a best-effort basis.
+pub fn write_err(s: str) needs { std.sys.Stdio } {
+    if s.is_empty() {
+        return
+    }
+    let _ = try {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(s))?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+/// Buffered line reader over `std.sys.Stdio.read_in` so multiple lines fed at once are preserved.
+pub struct LineReader {
+    buf: std.bytes.Bytes,
+    pos: u64,
+}
+
+/// Creates a new empty `LineReader`.
+pub fn LineReader.new() -> LineReader {
+    LineReader { buf: std.bytes.Bytes.new(), pos: 0 }
+}
+
+/// Reads the next line (without trailing `\r\n` or `\n`), or `.None` on EOF/error.
+pub fn LineReader.read_line(mut r: LineReader) -> Option<str> needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let view = r.buf.view_of()
+        let n = view.len()
+        while r.pos < n {
+            let b = view[r.pos]
+            r.pos += 1
+            if b == 10u8 {
+                let raw = out.to_str() catch { std.Malformed { .. } => "" }
+                return .Some(strip_cr(raw))
+            }
+            out.push_byte(b)
+        }
+        r.buf.clear()
+        r.pos = 0
+        let got = try {
+            std.sys.Stdio.read_in(mut r.buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got == 0 {
+            if out.len() > 0 {
+                let raw = out.to_str() catch { std.Malformed { .. } => "" }
+                return .Some(strip_cr(raw))
+            }
+            return .None
+        }
+    }
+}
+
+priv fn strip_cr(s: str) -> str {
+    if s.ends_with("\r") {
+        s[0..s.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Prompts on stderr and reads one line from stdin using a fresh reader.
+pub fn prompt_line(prompt: str) -> Option<str> needs { std.sys.Stdio } {
+    write_err(prompt)
+    let reader = LineReader.new()
+    reader.read_line()
+}
+
+/// Prompts on stderr and reads one line using `reader`.
+pub fn prompt_line_with(mut reader: LineReader, prompt: str) -> Option<str> needs { std.sys.Stdio } {
+    write_err(prompt)
+    reader.read_line()
+}
+
+/// Returns `width` spaces for simple text padding.
+pub fn spaces(width: u64) -> str {
+    let out = ""
+    for _i in 0..width {
+        out.push(" ")
+    }
+    out
+}
+
+/// Pads `s` on the right with ASCII spaces to at least `width` display columns.
+pub fn pad_cols(s: str, width: u64) -> str {
+    let w = ui.tokens.str_width_with(s, .Unicode)
+    if w >= width {
+        return s.clone()
+    }
+    let out = s.clone()
+    let rem = width - w
+    for _i in 0..rem {
+        out.push(" ")
+    }
+    out
+}
+
+/// Returns the lowercase extension (including leading `.`) of `path`, or `""`.
+pub fn lower_ext(path: str) -> str {
+    try {
+        let ext = std.path.extension(path)?
+        if ext.is_empty() {
+            ""
+        } else {
+            ".${std.text.ascii_lower_str(ext)}"
+        }
+    } catch {
+        std.NotFound { .. } => "",
+    }
+}
+
+/// Checks whether a string slice matches a `u32` list element by exact string equality.
+pub fn vec_contains_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
