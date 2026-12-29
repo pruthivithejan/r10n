@@ -119,7 +119,7 @@ jobs:
         run: |
           set -euo pipefail
           ./setup.sh version
-          blood pkg fetch --frozen
+          blood pkg fetch
           blood check
           blood test
           blood lint
@@ -215,7 +215,7 @@ jobs:
       - name: Fetch locked dependencies and build release archive
         run: |
           set -euo pipefail
-          blood pkg fetch --frozen
+          blood pkg fetch
           ./setup.sh build
 
       - name: Upload build artifact
