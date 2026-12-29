@@ -1,0 +1,848 @@
+/// Pure-Blood HTML page builders, Markdown preprocessing, and link rewriting for r10n's site.
+namespace r10n_site
+
+pub const SITE_ORIGIN: str = "https://pruthivithejan.github.io"
+pub const GITHUB_URL: str = "https://github.com/pruthivithejan/r10n"
+pub const X_URL: str = "https://x.com/pruthivithejan"
+pub const LINKEDIN_URL: str = "https://www.linkedin.com/in/pruthivithejan/"
+pub const INSTALL_CMD: str = "curl -fsSL https://raw.githubusercontent.com/pruthivithejan/r10n/main/install.sh | sh"
+pub const BUILD_SOURCE_CMD: str = "git clone https://github.com/pruthivithejan/r10n.git\ncd r10n\nblood build r10n.main -o r10n\n./r10n"
+
+pub struct DocEntry {
+    pub route: str
+    pub source_rel: str
+    pub title: str
+    pub section: str
+    pub group: str
+    pub description: str
+}
+
+/// Canonical ordered list of all 13 documentation pages (excluding `/` and `/404.html`).
+pub fn doc_entries() -> Vec<DocEntry> {
+    [
+        DocEntry {
+            route: "/get-started/",
+            source_rel: "docs/get-started/index.md",
+            title: "Get started",
+            section: "Get started",
+            group: "",
+            description: "Install r10n and run your first routine automation from the terminal.",
+        },
+        DocEntry {
+            route: "/get-started/install-binary/",
+            source_rel: "docs/get-started/install-binary.md",
+            title: "Install binary",
+            section: "Get started",
+            group: "",
+            description: "Install the standalone native r10n binary on macOS, Linux, or Windows.",
+        },
+        DocEntry {
+            route: "/get-started/native-shell/",
+            source_rel: "docs/get-started/native-shell.md",
+            title: "Native shell",
+            section: "Get started",
+            group: "",
+            description: "Use r10n from your shell with completions, paths, and exit codes.",
+        },
+        DocEntry {
+            route: "/get-started/run-on-terminal/",
+            source_rel: "docs/get-started/run-on-terminal.md",
+            title: "Run on terminal",
+            section: "Get started",
+            group: "",
+            description: "Navigate the keyboard-first picker, prompts, review step, and headless mode.",
+        },
+        DocEntry {
+            route: "/get-started/terminal-configuration/",
+            source_rel: "docs/get-started/terminal-configuration.md",
+            title: "Terminal configuration",
+            section: "Get started",
+            group: "",
+            description: "Configure themes, per-user settings, profiles, and OS credentials.",
+        },
+        DocEntry {
+            route: "/automations/",
+            source_rel: "docs/automations/index.md",
+            title: "All automations",
+            section: "Automations",
+            group: "",
+            description: "Browse every routine automation built into the pure-Blood r10n binary.",
+        },
+        DocEntry {
+            route: "/automations/images/",
+            source_rel: "docs/automations/images.md",
+            title: "Optimize images",
+            section: "Automations",
+            group: "Design",
+            description: "Compress and convert batches of images to WebP.",
+        },
+        DocEntry {
+            route: "/automations/website-images/",
+            source_rel: "docs/automations/website-images.md",
+            title: "Download website images",
+            section: "Automations",
+            group: "Design",
+            description: "Crawl a website and save converted image assets by page.",
+        },
+        DocEntry {
+            route: "/automations/video/",
+            source_rel: "docs/automations/video.md",
+            title: "Create asset video",
+            section: "Automations",
+            group: "Design",
+            description: "Turn images and PDF pages into a short MP4.",
+        },
+        DocEntry {
+            route: "/automations/sinhala-font/",
+            source_rel: "docs/automations/sinhala-font.md",
+            title: "Convert legacy Sinhala fonts",
+            section: "Automations",
+            group: "Design",
+            description: "Inspect legacy glyphs and build a Unicode TrueType font and WOFF2 webfont.",
+        },
+        DocEntry {
+            route: "/automations/fill-pdfs/",
+            source_rel: "docs/automations/fill-pdfs.md",
+            title: "Fill PDF templates",
+            section: "Automations",
+            group: "Documents",
+            description: "Generate personalized PDFs from structured recipient data.",
+        },
+        DocEntry {
+            route: "/automations/email/",
+            source_rel: "docs/automations/email.md",
+            title: "Send personalized email",
+            section: "Automations",
+            group: "Network",
+            description: "Send personalized messages with matching PDF attachments.",
+        },
+        DocEntry {
+            route: "/automations/contacts/",
+            source_rel: "docs/automations/contacts.md",
+            title: "Generate contacts",
+            section: "Automations",
+            group: "Utilities",
+            description: "Create a VCF contact list from phone numbers.",
+        },
+    ]
+}
+
+/// Normalizes `base_path` (e.g. `""` or `"/r10n"`) and joins it with `path`.
+pub fn join_url(base_path: str, path: str) -> str {
+    web.join_base(base_path, path)
+}
+
+/// Strips a leading YAML frontmatter block (`---\n...\n---\n`) if present.
+pub fn strip_frontmatter(src: str) -> str {
+    let n = src.len()
+    let start: u64 = 0u64
+    if n >= 3u64 && src.byte(0u64) == 0xefu8 && src.byte(1u64) == 0xbbu8 && src.byte(2u64) == 0xbfu8 {
+        start = 3u64
+    }
+    let rest = src[start..n]
+    let header_len: u64 = if rest.starts_with("---\r\n") {
+        5u64
+    } else if rest.starts_with("---\n") {
+        4u64
+    } else {
+        return src.clone()
+    }
+    let pos = header_len
+    while pos < rest.len() {
+        let line_end = rest.find_from("\n", pos) catch { NotFound { .. } => rest.len() }
+        let raw_line = rest[pos..line_end]
+        let line = if raw_line.ends_with("\r") { raw_line[0u64..(raw_line.len() - 1u64)] } else { raw_line }
+        if line == "---" || line == "..." {
+            let after = if line_end < rest.len() { line_end + 1u64 } else { rest.len() }
+            return rest[after..rest.len()].clone()
+        }
+        if line_end >= rest.len() {
+            break
+        }
+        pos = line_end + 1u64
+    }
+    src.clone()
+}
+
+/// Extracts the text of the first ATX `# Heading` line from Markdown (after frontmatter).
+pub fn extract_h1(src: str) -> str {
+    let body = strip_frontmatter(src)
+    let lines = body.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("# ") {
+            let h = line[2u64..line.len()].trim()
+            if !h.is_empty() {
+                return h
+            }
+        }
+    }
+    ""
+}
+
+priv fn split_route_segs(route: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = route.split("/")
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() {
+            out.push(parts[i].clone())
+        }
+    }
+    out
+}
+
+/// Directory segments containing the Markdown source file for `route`.
+/// `/` -> `[]`, `/get-started/` -> `["get-started"]`, `/get-started/install-binary/` -> `["get-started"]`.
+priv fn doc_source_dir_segs(route: str) -> Vec<str> {
+    let segs = split_route_segs(route)
+    if segs.len() <= 1u64 {
+        return segs
+    }
+    let out: Vec<str> = []
+    for i in 0..(segs.len() - 1u64) {
+        out.push(segs[i].clone())
+    }
+    out
+}
+
+priv fn is_external_or_anchor_href(href: str) -> bool {
+    href.is_empty()
+        || href.starts_with("#")
+        || href.starts_with("http://")
+        || href.starts_with("https://")
+        || href.starts_with("mailto:")
+        || href.starts_with("tel:")
+        || href.starts_with("data:")
+        || href.starts_with("javascript:")
+        || href.starts_with("//")
+}
+
+priv fn split_href_frag(href: str) -> (str, str) {
+    for i in 0..href.len() {
+        let b = href.byte(i)
+        if b == '#' {
+            return (href[0u64..i].clone(), href[i..href.len()].clone())
+        }
+    }
+    (href.clone(), "")
+}
+
+priv fn rewrite_one_md_href(href: str, route: str, base_path: str) -> str {
+    if is_external_or_anchor_href(href) {
+        return href.clone()
+    }
+    let (path_part, frag) = split_href_frag(href)
+    if !path_part.ends_with(".md") {
+        return href.clone()
+    }
+    let segs: Vec<str> = if path_part.starts_with("/") {
+        []
+    } else {
+        doc_source_dir_segs(route)
+    }
+    let parts = path_part.split("/")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if p == ".." {
+            if !segs.is_empty() {
+                let _ = segs.pop() catch { NotFound { .. } => "" }
+            }
+            continue
+        }
+        segs.push(p.clone())
+    }
+    if segs.is_empty() {
+        let root = join_url(base_path, "/")
+        return "$root$frag"
+    }
+    let last_idx = segs.len() - 1u64
+    let last = segs[last_idx]
+    let route_segs: Vec<str> = []
+    for i in 0..last_idx {
+        route_segs.push(segs[i].clone())
+    }
+    if last == "index.md" {
+        // Drop index.md to emit clean trailing-slash directory URL.
+    } else if last.ends_with(".md") {
+        route_segs.push(last[0u64..(last.len() - 3u64)].clone())
+    } else {
+        route_segs.push(last.clone())
+    }
+    let rel = std.bytes.Bytes.new()
+    rel.push_byte('/')
+    for i in 0..route_segs.len() {
+        rel.push_str(route_segs[i])
+        rel.push_byte('/')
+    }
+    let joined = join_url(base_path, std.text.from_utf8_lossy(rel.view_of()))
+    "$joined$frag"
+}
+
+/// Rewrites relative `href="...md"` and `href="...md#frag"` links in rendered HTML to site routes.
+pub fn rewrite_md_links(html: str, route: str, base_path: str) -> str {
+    let needle = "href=\""
+    let n = html.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    let pos: u64 = 0u64
+    while pos < n {
+        let found = html.find_from(needle, pos) catch { NotFound { .. } => n }
+        if found >= n {
+            out.push_str(html[pos..n])
+            break
+        }
+        let val_start = found + needle.len()
+        if found > 0u64 {
+            let prev = html.byte(found - 1u64)
+            if prev != ' ' && prev != '\t' && prev != '\n' && prev != '\r' {
+                out.push_str(html[pos..val_start])
+                pos = val_start
+                continue
+            }
+        }
+        out.push_str(html[pos..val_start])
+        let val_end = html.find_from("\"", val_start) catch { NotFound { .. } => n }
+        if val_end >= n {
+            out.push_str(html[val_start..n])
+            break
+        }
+        let raw_href = html[val_start..val_end].clone()
+        out.push_str(rewrite_one_md_href(raw_href, route, base_path))
+        pos = val_end
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Strips frontmatter, renders GFM Markdown to HTML, and rewrites relative `.md` links.
+pub fn render_markdown(src: str, route: str, base_path: str) -> str {
+    let body = strip_frontmatter(src)
+    let html = md.to_html_with(body, md.Options.gfm())
+    rewrite_md_links(html, route, base_path)
+}
+
+priv fn github_icon(mut v: web.View<web.NoMsg>) {
+    v.svg("0 0 16 16") { v =>
+        v.aria_hidden()
+        v.svg_path("M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z")
+    }
+}
+
+priv fn theme_wordmark(base_path: str, alt: str, mut v: web.View<web.NoMsg>) {
+    v.img(join_url(base_path, "/assets/brand/r10n.svg"), alt) { v =>
+        v.class("r10n-logo-dark")
+        v.width_attr("1200")
+        v.height_attr("376")
+    }
+    v.img(join_url(base_path, "/assets/brand/r10n-dark.svg"), alt) { v =>
+        v.class("r10n-logo-light")
+        v.width_attr("1200")
+        v.height_attr("376")
+    }
+}
+
+priv fn draw_header(base_path: str, active_section: str, with_theme_btn: bool, mut v: web.View<web.NoMsg>) {
+    v.a("#main-content") { v =>
+        v.class("skip-link")
+        v.text("Skip to content")
+    }
+    v.header { v =>
+        v.class("r10n-header")
+        v.div { v =>
+            v.class("r10n-header__inner")
+            v.a(join_url(base_path, "/")) { v =>
+                v.class("r10n-brand")
+                v.aria_label("r10n home")
+                theme_wordmark(base_path, "r10n", mut v)
+            }
+            v.nav { v =>
+                v.class("r10n-nav")
+                v.aria_label("Primary")
+                v.a(join_url(base_path, "/get-started/")) { v =>
+                    if active_section == "Get started" {
+                        v.aria("current", "page")
+                    }
+                    v.text("Get started")
+                }
+                v.a(join_url(base_path, "/automations/")) { v =>
+                    if active_section == "Automations" {
+                        v.aria("current", "page")
+                    }
+                    v.text("Automations")
+                }
+                v.a(GITHUB_URL) { v =>
+                    v.class("r10n-nav__gh")
+                    github_icon(mut v)
+                    v.span { v => v.text("GitHub") }
+                }
+                if with_theme_btn {
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("r10n-nav__btn")
+                        v.client_theme_toggle()
+                        v.text("Theme")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_footer(base_path: str, mut v: web.View<web.NoMsg>) {
+    v.footer { v =>
+        v.class("r10n-footer")
+        v.div { v =>
+            v.class("r10n-footer__inner")
+            v.span { v => v.text("r10n · pure-Blood routine automation.") }
+            v.div { v =>
+                v.class("r10n-footer__links")
+                v.a(GITHUB_URL) { v => v.text("GitHub") }
+                v.a(X_URL) { v => v.text("X") }
+                v.a(LINKEDIN_URL) { v => v.text("LinkedIn") }
+                v.a(join_url(base_path, "/llms.txt")) { v => v.text("llms.txt") }
+            }
+        }
+    }
+}
+
+priv fn base_head(
+    title: str,
+    desc: str,
+    canonical: str,
+    css_url: str,
+    base_path: str,
+    theme_init: bool,
+) -> web.Head {
+    let h = web.Head.new(title)
+    h.description = desc.clone()
+    h.canonical = canonical.clone()
+    h.theme_color = "#070113"
+    h.color_scheme = "dark light"
+    h.favicon_svg(join_url(base_path, "/assets/brand/favicon.svg"))
+    h.llms_txt(join_url(base_path, "/llms.txt"))
+    h.stylesheet(css_url)
+    h.theme_init = theme_init
+    h.og = web.OgMeta {
+        site_name: "r10n",
+        title: title.clone(),
+        description: desc.clone(),
+        url: canonical.clone(),
+    }
+    h.twitter = web.TwitterMeta {
+        card: "summary_large_image",
+        title: title.clone(),
+        description: desc.clone(),
+    }
+    h
+}
+
+priv fn feature_card(meta: str, title: str, body: str, mut v: web.View<web.NoMsg>) {
+    v.article { v =>
+        v.class("r10n-card")
+        v.span { v => v.class("r10n-card__meta"); v.text(meta) }
+        v.span { v => v.class("r10n-card__title"); v.text(title) }
+        v.span { v => v.class("r10n-card__body"); v.text(body) }
+    }
+}
+
+priv fn automation_card(base_path: str, route: str, group: str, title: str, body: str, mut v: web.View<web.NoMsg>) {
+    v.a(join_url(base_path, route)) { v =>
+        v.class("r10n-card")
+        v.span { v => v.class("r10n-card__meta"); v.text(group) }
+        v.span { v => v.class("r10n-card__title"); v.text(title) }
+        v.span { v => v.class("r10n-card__body"); v.text(body) }
+    }
+}
+
+priv fn install_card(label: str, code_text: str, copy_text: str, mut v: web.View<web.NoMsg>) {
+    v.div { v =>
+        v.class("r10n-install__card")
+        v.div { v =>
+            v.class("r10n-install__head")
+            v.span { v => v.class("r10n-install__label"); v.text(label) }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("r10n-copy")
+                v.client_copy(copy_text, "Copied")
+                v.text("Copy")
+            }
+        }
+        v.pre { v =>
+            v.class("r10n-install__code")
+            v.code { v => v.text(code_text) }
+        }
+    }
+}
+
+/// Landing page (Tier 1: `client_copy`, `client_theme_toggle`, 0 B WASM).
+pub fn home_page(css_url: str, base_path: str, canonical: str, about_html: str) -> web.Document {
+    let v = web.View.new<web.NoMsg>()
+    draw_header(base_path, "", true, mut v)
+    v.main_el { v =>
+        v.id("main-content")
+        v.class("r10n-main")
+        v.div { v =>
+            v.class("r10n-landing")
+
+            // Hero
+            v.section { v =>
+                v.class("r10n-hero")
+                v.aria("labelledby", "r10n-hero-title")
+                v.h1 { v =>
+                    v.class("r10n-hero__logo")
+                    v.id("r10n-hero-title")
+                    theme_wordmark(base_path, "r10n", mut v)
+                }
+                v.p { v =>
+                    v.class("r10n-hero__tagline")
+                    v.text("Routine automation in an accessible, keyboard-first terminal.")
+                }
+                v.p { v =>
+                    v.class("r10n-hero__lede")
+                    v.text("Images, video, Sinhala fonts, PDFs, email, and contacts. One pure-Blood native binary, reviewed before every run.")
+                }
+                v.div { v =>
+                    v.class("r10n-hero__actions")
+                    v.a(join_url(base_path, "/get-started/")) { v =>
+                        v.class("r10n-button r10n-button--solid")
+                        v.text("Get started")
+                    }
+                    v.a(join_url(base_path, "/automations/")) { v =>
+                        v.class("r10n-button")
+                        v.text("Browse automations")
+                    }
+                }
+                v.div { v =>
+                    v.class("r10n-cmdbox")
+                    v.code { v => v.text(INSTALL_CMD) }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("r10n-copy")
+                        v.client_copy(INSTALL_CMD, "Copied")
+                        v.text("Copy")
+                    }
+                }
+            }
+
+            // Terminal showcase
+            v.section { v =>
+                v.class("r10n-showcase")
+                v.aria("labelledby", "r10n-showcase-title")
+                v.div { v =>
+                    v.class("r10n-terminal")
+                    v.aria_hidden()
+                    v.div { v =>
+                        v.class("r10n-terminal__bar")
+                        v.span { _ => () }
+                        v.span { _ => () }
+                        v.span { _ => () }
+                        v.el("b") { v => v.text("r10n") }
+                    }
+                    v.pre { v =>
+                        v.class("r10n-terminal__body")
+                        v.code { v =>
+                            v.text("$ r10n\n\n  Search automations\n\n  › Optimize images            WebP batches with size limits\n  › Download website images    Crawl and save assets by page\n  › Create asset video         Images & PDF pages → MP4\n  › Convert Sinhala fonts      Legacy TTF → Unicode & WOFF2\n  › Fill PDF templates         CSV → personalized PDFs\n  › Send personalized email    Messages with PDF attachments\n  › Generate contacts          VCF cards from phone numbers\n\n  ↑↓ move   ↵ run   esc close")
+                        }
+                    }
+                }
+                v.div { v =>
+                    v.class("r10n-showcase__copy")
+                    v.h2 { v =>
+                        v.id("r10n-showcase-title")
+                        v.text("One picker. Every workflow.")
+                    }
+                    v.p { v =>
+                        v.text("Search automations, fill validated inputs, review the resolved paths, then confirm. The same contract runs headless with ")
+                        v.code { v => v.text("--yes") }
+                        v.text(".")
+                    }
+                    v.ul { v =>
+                        v.class("r10n-list")
+                        v.li { v => v.text("Interactive TUI picker and linear prompts built in pure Blood") }
+                        v.li { v => v.text("Live progress, cancellation, and exact artifact paths") }
+                        v.li { v => v.text("Per-user settings, profiles, and OS credential storage") }
+                    }
+                }
+            }
+
+            // 6-card feature grid
+            v.section { v =>
+                v.class("r10n-section")
+                v.aria("labelledby", "r10n-features-title")
+                v.h2 { v =>
+                    v.id("r10n-features-title")
+                    v.text("Built for repetition")
+                }
+                v.p { v =>
+                    v.class("r10n-section__lede")
+                    v.text("The boring parts of routine work are checked, resolved, and reported for you.")
+                }
+                v.div { v =>
+                    v.class("r10n-grid r10n-grid--features")
+                    feature_card("Input", "Keyboard-first", "Searchable picker, linear prompts, and visible focus.", mut v)
+                    feature_card("Safety", "Reviewed before running", "Resolved inputs and artifact paths shown before anything starts.", mut v)
+                    feature_card("Automation", "Headless when needed", "Complete inputs plus --yes run cleanly without interactive prompts.", mut v)
+                    feature_card("Output", "Clear results", "Progress, cancellation, and the exact paths created or updated.", mut v)
+                    feature_card("System", "Native settings", "Per-user preferences and named profiles, never project folders.", mut v)
+                    feature_card("Runtime", "Single native binary", "Compiled directly with Blood with zero Python or Node runtime required.", mut v)
+                }
+            }
+
+            // 7-card automations grid
+            v.section { v =>
+                v.class("r10n-section")
+                v.aria("labelledby", "r10n-automations-title")
+                v.div { v =>
+                    v.class("r10n-section__head")
+                    v.h2 { v =>
+                        v.id("r10n-automations-title")
+                        v.text("Automations")
+                    }
+                    v.a(join_url(base_path, "/automations/")) { v =>
+                        v.class("r10n-textlink")
+                        v.text("All automations →")
+                    }
+                }
+                v.div { v =>
+                    v.class("r10n-grid")
+                    automation_card(base_path, "/automations/images/", "Design", "Optimize images", "Compress and convert batches of images to WebP.", mut v)
+                    automation_card(base_path, "/automations/website-images/", "Design", "Download website images", "Crawl a website and save converted image assets by page.", mut v)
+                    automation_card(base_path, "/automations/video/", "Design", "Create asset video", "Turn images and PDF pages into a short MP4.", mut v)
+                    automation_card(base_path, "/automations/sinhala-font/", "Design", "Convert legacy Sinhala fonts", "Inspect legacy glyphs and build a Unicode TrueType font and WOFF2 webfont.", mut v)
+                    automation_card(base_path, "/automations/fill-pdfs/", "Documents", "Fill PDF templates", "Generate personalized PDFs from structured recipient data.", mut v)
+                    automation_card(base_path, "/automations/email/", "Network", "Send personalized email", "Send personalized messages with matching PDF attachments.", mut v)
+                    automation_card(base_path, "/automations/contacts/", "Utilities", "Generate contacts", "Create a VCF contact list from phone numbers.", mut v)
+                }
+            }
+
+            // What is r10n?
+            v.section { v =>
+                v.class("r10n-section")
+                v.aria("labelledby", "r10n-about-title")
+                v.h2 { v =>
+                    v.id("r10n-about-title")
+                    v.text("What is r10n?")
+                }
+                v.div { v =>
+                    v.class("r10n-prose-short")
+                    if about_html.trim().is_empty() {
+                        v.p { v =>
+                            v.text("r10n is a single native CLI for routine workflows: optimizing image batches, crawling website assets, assembling MP4 slideshows, converting legacy Sinhala fonts, filling PDF templates, sending personalized email, and generating VCF contact cards.")
+                        }
+                        v.p { v =>
+                            v.text("Written in pure Blood, it ships without a Python or Node runtime, validates every input before execution, and keeps the same contract across the interactive terminal picker and headless scripting.")
+                        }
+                    } else {
+                        v.raw_html(web.SafeHtml.raw_trusted(about_html.clone()))
+                    }
+                }
+            }
+
+            // Install cards
+            v.section { v =>
+                v.class("r10n-install")
+                v.aria("labelledby", "r10n-install-title")
+                v.h2 { v =>
+                    v.id("r10n-install-title")
+                    v.text("Install once. Run anywhere.")
+                }
+                v.div { v =>
+                    v.class("r10n-install__grid")
+                    install_card("Standalone", "$INSTALL_CMD\nr10n", INSTALL_CMD, mut v)
+                    install_card("Build from source", BUILD_SOURCE_CMD, BUILD_SOURCE_CMD, mut v)
+                }
+                v.p { v =>
+                    v.class("r10n-install__note")
+                    v.text("macOS arm64, Linux x86_64, and Linux arm64. Pure-Blood binary built with Blood v0.0.26.")
+                }
+            }
+        }
+    }
+    draw_footer(base_path, mut v)
+    let h = base_head(
+        "r10n — routine automation in a keyboard-first terminal",
+        "Images, video, Sinhala fonts, PDFs, email, and contacts in one pure-Blood native CLI.",
+        canonical,
+        css_url,
+        base_path,
+        true,
+    )
+    web.Document.from_view(move h, v)
+}
+
+priv fn sidebar_link(base_path: str, active_route: str, entry: DocEntry, mut v: web.View<web.NoMsg>) {
+    v.li { v =>
+        v.a(join_url(base_path, entry.route)) { v =>
+            v.class("r10n-sidebar__link")
+            if entry.route == active_route {
+                v.aria("current", "page")
+            }
+            v.text(entry.title)
+        }
+    }
+}
+
+priv fn draw_sidebar_group(
+    base_path: str,
+    active_route: str,
+    entries: Vec<DocEntry>,
+    section: str,
+    group: str,
+    mut v: web.View<web.NoMsg>,
+) {
+    let any = false
+    for i in 0..entries.len() {
+        if entries[i].section == section && entries[i].group == group {
+            any = true
+        }
+    }
+    if !any { return }
+    if !group.is_empty() {
+        v.p { v => v.class("r10n-sidebar__sub"); v.text(group) }
+    }
+    v.ul { v =>
+        v.class("r10n-sidebar__list")
+        for i in 0..entries.len() {
+            if entries[i].section == section && entries[i].group == group {
+                sidebar_link(base_path, active_route, entries[i], mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_sidebar(base_path: str, active_route: str, entries: Vec<DocEntry>, mut v: web.View<web.NoMsg>) {
+    v.aside { v =>
+        v.class("r10n-sidebar")
+        v.details { v =>
+            v.class("r10n-sidebar__details")
+            v.bool_attr("open", true)
+            v.summary { v => v.text("Documentation") }
+            v.nav { v =>
+                v.class("r10n-sidebar__nav")
+                v.aria_label("Documentation")
+                v.div { v =>
+                    v.class("r10n-sidebar__group")
+                    v.p { v => v.class("r10n-sidebar__heading"); v.text("Get started") }
+                    draw_sidebar_group(base_path, active_route, entries, "Get started", "", mut v)
+                }
+                v.div { v =>
+                    v.class("r10n-sidebar__group")
+                    v.p { v => v.class("r10n-sidebar__heading"); v.text("Automations") }
+                    draw_sidebar_group(base_path, active_route, entries, "Automations", "", mut v)
+                    draw_sidebar_group(base_path, active_route, entries, "Automations", "Design", mut v)
+                    draw_sidebar_group(base_path, active_route, entries, "Automations", "Documents", mut v)
+                    draw_sidebar_group(base_path, active_route, entries, "Automations", "Network", mut v)
+                    draw_sidebar_group(base_path, active_route, entries, "Automations", "Utilities", mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_pager(base_path: str, active_route: str, entries: Vec<DocEntry>, mut v: web.View<web.NoMsg>) {
+    let idx: u64 = entries.len()
+    for i in 0..entries.len() {
+        if entries[i].route == active_route {
+            idx = i
+            break
+        }
+    }
+    if idx >= entries.len() { return }
+    let has_prev = idx > 0u64
+    let has_next = idx + 1u64 < entries.len()
+    if !has_prev && !has_next { return }
+    v.nav { v =>
+        v.class("r10n-pager")
+        v.aria_label("Page navigation")
+        if has_prev {
+            let prev = entries[idx - 1u64]
+            v.a(join_url(base_path, prev.route)) { v =>
+                v.class("r10n-pager__link")
+                v.span { v => v.class("r10n-pager__dir"); v.text("← Previous") }
+                v.span { v => v.class("r10n-pager__title"); v.text(prev.title) }
+            }
+        }
+        if has_next {
+            let next = entries[idx + 1u64]
+            v.a(join_url(base_path, next.route)) { v =>
+                v.class("r10n-pager__link r10n-pager__link--next")
+                v.span { v => v.class("r10n-pager__dir"); v.text("Next →") }
+                v.span { v => v.class("r10n-pager__title"); v.text(next.title) }
+            }
+        }
+    }
+}
+
+/// Documentation page (Tier 1: theme toggle, sidebar, rendered GFM content, prev/next nav).
+pub fn doc_page(
+    entry: DocEntry,
+    entries: Vec<DocEntry>,
+    css_url: str,
+    base_path: str,
+    canonical: str,
+    title: str,
+    body_html: str,
+) -> web.Document {
+    let v = web.View.new<web.NoMsg>()
+    draw_header(base_path, entry.section, true, mut v)
+    v.main_el { v =>
+        v.id("main-content")
+        v.class("r10n-main")
+        v.div { v =>
+            v.class("r10n-docs")
+            draw_sidebar(base_path, entry.route, entries, mut v)
+            v.article { v =>
+                v.class("r10n-doc")
+                v.div { v =>
+                    v.class("r10n-prose")
+                    v.raw_html(web.SafeHtml.raw_trusted(body_html.clone()))
+                }
+                draw_pager(base_path, entry.route, entries, mut v)
+            }
+        }
+    }
+    draw_footer(base_path, mut v)
+    let page_title = if title.is_empty() { "${entry.title} — r10n" } else { "$title — r10n" }
+    let h = base_head(
+        page_title,
+        entry.description,
+        canonical,
+        css_url,
+        base_path,
+        true,
+    )
+    web.Document.from_view(move h, v)
+}
+
+/// 404 page (Tier 0: NO theme toggle, NO copy ops, NO <script> tags, excluded from sitemap).
+pub fn not_found_page(css_url: str, base_path: str) -> web.Document {
+    let v = web.View.new<web.NoMsg>()
+    draw_header(base_path, "", false, mut v)
+    v.main_el { v =>
+        v.id("main-content")
+        v.class("r10n-main")
+        v.section { v =>
+            v.class("r10n-notfound")
+            v.h1 { v => v.text("404") }
+            v.p { v => v.text("That page does not exist.") }
+            v.a(join_url(base_path, "/")) { v =>
+                v.class("r10n-button r10n-button--solid")
+                v.text("Back home")
+            }
+        }
+    }
+    draw_footer(base_path, mut v)
+    let h = base_head(
+        "Not found — r10n",
+        "Page not found.",
+        "",
+        css_url,
+        base_path,
+        false,
+    )
+    h.robots = "noindex"
+    let d = web.Document.from_view(move h, v)
+    d.in_sitemap = false
+    d
+}

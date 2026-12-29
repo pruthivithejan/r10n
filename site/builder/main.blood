@@ -1,0 +1,98 @@
+/// CLI entrypoint for r10n's pure-Blood static website and documentation generator.
+/// Usage: r10n-site [out_dir] [repo_root] [base_path]
+namespace r10n_site
+
+priv fn read_optional_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return ""
+    }
+    std.sys.Fs.read_text(path) catch {
+        Malformed { .. } => fail std.sys.io(.Invalid, path),
+        e => fail e,
+    }
+}
+
+priv fn add_brand_asset(mut site: web_build.Site, repo_root: str, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = std.path.join(repo_root, "docs/assets/brand/$name")
+    let out_rel = "assets/brand/$name"
+    site.add_raw_file(out_rel, src)?
+    ()
+}
+
+pub fn build_site(out_dir: str, repo_root: str, base_path: str) -> web_build.BuildReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let site = web_build.Site.new(out_dir)
+    site.origin = SITE_ORIGIN
+    site.base_path = base_path.clone()
+    site.runtime_file = ".blood-web/js/blood-dom.min.js"
+
+    let css_path = std.path.join(repo_root, "site/builder/styles.css")
+    let css_url = if std.sys.Fs.exists(css_path)? {
+        site.add_asset("styles.css", css_path)?
+    } else {
+        site.add_asset("styles.css", "builder/styles.css")?
+    }
+
+    // Raw brand assets (unhashed so docs/header/favicon paths stay stable across builds).
+    add_brand_asset(mut site, repo_root, "r10n.svg")?
+    add_brand_asset(mut site, repo_root, "r10n-dark.svg")?
+    add_brand_asset(mut site, repo_root, "favicon.svg")?
+    add_brand_asset(mut site, repo_root, "favicon-dark.svg")?
+
+    // llms.txt copied verbatim from docs/llms.txt.
+    let llms_src = std.path.join(repo_root, "docs/llms.txt")
+    if std.sys.Fs.exists(llms_src)? {
+        site.add_raw_file("llms.txt", llms_src)?
+    }
+
+    // Home page.
+    let home_md = read_optional_text(std.path.join(repo_root, "docs/index.md"))?
+    let about_html = if home_md.trim().is_empty() {
+        ""
+    } else {
+        render_markdown(home_md, "/", base_path)
+    }
+    site.add_page("/", home_page(css_url, base_path, site.canonical("/"), about_html))
+
+    // All 13 docs pages.
+    let entries = doc_entries()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let md_src = std.sys.Fs.read_text(std.path.join(repo_root, entry.source_rel)) catch {
+            Malformed { .. } => fail std.sys.io(.Invalid, entry.source_rel),
+            e => fail e,
+        }
+        let h1 = extract_h1(md_src)
+        let title = if h1.is_empty() { entry.title.clone() } else { h1 }
+        let body_html = render_markdown(md_src, entry.route, base_path)
+        site.add_page(
+            entry.route,
+            doc_page(entry, entries, css_url, base_path, site.canonical(entry.route), title, body_html),
+        )
+    }
+
+    // Tier 0 404 page (zero JS, excluded from sitemap.xml).
+    site.add_page("/404.html", not_found_page(css_url, base_path))
+
+    site.build()?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out_dir = if args.len() > 0u64 { args[0].clone() } else { "dist" }
+        let repo_root = if args.len() > 1u64 { args[1].clone() } else { ".." }
+        let base_path = if args.len() > 2u64 { args[2].clone() } else { "" }
+
+        let ok = try {
+            let rep = build_site(out_dir, repo_root, base_path)?
+            std.sys.Stdio.write_out(rep.format_table())?
+            true
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("r10n-site build failed: $e")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

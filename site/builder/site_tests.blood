@@ -1,0 +1,153 @@
+/// Unit and MemFs end-to-end tests for r10n's pure-Blood static site generator.
+namespace r10n_site_tests
+
+test "strip_frontmatter removes leading YAML block and leaves normal markdown" {
+    let with_fm = "---\ntitle: Hello\ndescription: World\n---\n# Heading\n\nBody\n"
+    assert r10n_site.strip_frontmatter(with_fm) == "# Heading\n\nBody\n"
+
+    let with_crlf = "---\r\ntitle: Hello\r\n---\r\n# Heading\r\n"
+    assert r10n_site.strip_frontmatter(with_crlf) == "# Heading\r\n"
+
+    let plain = "# Just a heading\n\nText\n"
+    assert r10n_site.strip_frontmatter(plain) == plain
+
+    let unclosed = "---\ntitle: Unclosed\n# Still here"
+    assert r10n_site.strip_frontmatter(unclosed) == unclosed
+}
+
+test "extract_h1 reads first ATX heading after frontmatter" {
+    let md = "---\ntitle: Meta\n---\n\n# Real Title\n\n## Subheading\n"
+    assert r10n_site.extract_h1(md) == "Real Title"
+    assert r10n_site.extract_h1("## Only H2\nbody") == ""
+}
+
+test "join_url handles empty and prefixed base paths" {
+    assert r10n_site.join_url("", "/") == "/"
+    assert r10n_site.join_url("", "/get-started/") == "/get-started/"
+    assert r10n_site.join_url("/r10n", "/") == "/r10n/"
+    assert r10n_site.join_url("/r10n/", "/automations/images/") == "/r10n/automations/images/"
+    assert r10n_site.join_url("r10n", "/llms.txt") == "/r10n/llms.txt"
+}
+
+test "rewrite_md_links rewrites relative markdown links for root and subpath" {
+    let sample = "<a href=\"install-binary.md\">A</a> <a href=\"../automations/index.md\">B</a> <a href=\"images.md#options\">C</a> <a href=\"https://example.com/a.md\">Ext</a> <a href=\"#top\">Hash</a> <a href=\"mailto:a@b.com\">Mail</a>"
+
+    let root = r10n_site.rewrite_md_links(sample, "/get-started/", "")
+    assert root.contains("href=\"/get-started/install-binary/\"")
+    assert root.contains("href=\"/automations/\"")
+    assert root.contains("href=\"/get-started/images/#options\"")
+    assert root.contains("href=\"https://example.com/a.md\"")
+    assert root.contains("href=\"#top\"")
+    assert root.contains("href=\"mailto:a@b.com\"")
+
+    let sub = r10n_site.rewrite_md_links(sample, "/get-started/native-shell/", "/r10n")
+    assert sub.contains("href=\"/r10n/get-started/install-binary/\"")
+    assert sub.contains("href=\"/r10n/automations/\"")
+    assert sub.contains("href=\"/r10n/get-started/images/#options\"")
+
+    let from_home = r10n_site.rewrite_md_links("<a href=\"get-started/index.md\">Go</a>", "/", "/r10n")
+    assert from_home.contains("href=\"/r10n/get-started/\"")
+
+    let up_home = r10n_site.rewrite_md_links("<a href=\"../index.md\">Home</a>", "/get-started/", "/r10n")
+    assert up_home.contains("href=\"/r10n/\"")
+}
+
+test "home_page has all 7 automations, copy buttons, and theme toggle" {
+    let doc = r10n_site.home_page("/r10n/assets/styles.abc.css", "/r10n", "https://pruthivithejan.github.io/r10n/", "<p>About r10n.</p>")
+    assert doc.tier is .Ops
+    let html = doc.render()
+    assert html.contains("data-bw-theme=\"toggle\"")
+    assert html.contains("data-bw-copy=")
+    assert html.contains("/r10n/automations/images/")
+    assert html.contains("/r10n/automations/website-images/")
+    assert html.contains("/r10n/automations/video/")
+    assert html.contains("/r10n/automations/sinhala-font/")
+    assert html.contains("/r10n/automations/fill-pdfs/")
+    assert html.contains("/r10n/automations/email/")
+    assert html.contains("/r10n/automations/contacts/")
+    assert html.contains("About r10n.")
+    assert html.contains("localStorage.getItem('bw-theme')")
+}
+
+test "not_found_page is Tier 0 with zero script tags" {
+    let doc = r10n_site.not_found_page("/assets/styles.abc.css", "")
+    assert doc.tier is .Static
+    assert !doc.in_sitemap
+    let html = doc.render()
+    assert !html.contains("<script")
+    assert !html.contains("data-bw-theme")
+    assert !html.contains("data-bw-copy")
+    assert html.contains("noindex")
+}
+
+test "doc_page renders sidebar active state, markdown HTML, and pager" {
+    let entries = r10n_site.doc_entries()
+    let entry = entries[1]
+    let html_body = r10n_site.render_markdown("# Install binary\n\nSee [next](native-shell.md).\n", entry.route, "/r10n")
+    let doc = r10n_site.doc_page(
+        entry,
+        entries,
+        "/r10n/assets/styles.abc.css",
+        "/r10n",
+        "https://pruthivithejan.github.io/r10n/get-started/install-binary/",
+        "Install binary",
+        html_body,
+    )
+    assert doc.tier is .Ops
+    let html = doc.render()
+    assert html.contains("Install binary — r10n")
+    assert html.contains("href=\"/r10n/get-started/native-shell/\"")
+    assert html.contains("aria-current=\"page\"")
+    assert html.contains("← Previous")
+    assert html.contains("Next →")
+    assert html.contains("data-bw-theme=\"toggle\"")
+}
+
+test "build_site renders full 15-page site under MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".blood-web/js")?
+        std.sys.write_text(".blood-web/js/blood-dom.min.js", "export const bw=1;")?
+        std.sys.Fs.make_dir_all("repo/site/builder")?
+        std.sys.write_text("repo/site/builder/styles.css", ":root{--bg:#070113;--fg:#f4f1fb}")?
+        std.sys.Fs.make_dir_all("repo/docs/assets/brand")?
+        std.sys.write_text("repo/docs/assets/brand/r10n.svg", "<svg></svg>")?
+        std.sys.write_text("repo/docs/assets/brand/r10n-dark.svg", "<svg></svg>")?
+        std.sys.write_text("repo/docs/assets/brand/favicon.svg", "<svg></svg>")?
+        std.sys.write_text("repo/docs/assets/brand/favicon-dark.svg", "<svg></svg>")?
+        std.sys.write_text("repo/docs/llms.txt", "# r10n\n")?
+        std.sys.write_text("repo/docs/index.md", "Pure-Blood routine automation.\n")?
+
+        let entries = r10n_site.doc_entries()
+        assert entries.len() == 13u64
+        for i in 0..entries.len() {
+            let path = std.path.join("repo", entries[i].source_rel)
+            let parent = std.path.parent(path) ?? ""
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+            std.sys.write_text(path, "---\ntitle: Doc\n---\n# ${entries[i].title}\n\nHello.\n")?
+        }
+
+        let rep = r10n_site.build_site("dist", "repo", "/r10n")?
+        assert rep.pages.len() == 15u64
+        assert rep.runtime_emitted
+        assert std.sys.Fs.exists("dist/index.html")?
+        assert std.sys.Fs.exists("dist/404.html")?
+        assert std.sys.Fs.exists("dist/llms.txt")?
+        assert std.sys.Fs.exists("dist/assets/brand/r10n.svg")?
+        assert std.sys.Fs.exists("dist/assets/brand/r10n-dark.svg")?
+        assert std.sys.Fs.exists("dist/assets/brand/favicon.svg")?
+        assert std.sys.Fs.exists("dist/assets/brand/favicon-dark.svg")?
+        assert std.sys.Fs.exists("dist/get-started/install-binary/index.html")?
+        assert std.sys.Fs.exists("dist/automations/sinhala-font/index.html")?
+        assert std.sys.Fs.exists("dist/automations/contacts/index.html")?
+
+        let p404 = std.sys.Fs.read_text("dist/404.html")?
+        assert !p404.contains("<script")
+
+        let sm = std.sys.Fs.read_text("dist/sitemap.xml")?
+        assert sm.contains("https://pruthivithejan.github.io/r10n/get-started/")
+        assert sm.contains("https://pruthivithejan.github.io/r10n/automations/email/")
+        assert !sm.contains("404")
+    }
+}
