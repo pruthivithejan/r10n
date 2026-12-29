@@ -1,0 +1,898 @@
+namespace r10n.tui
+
+/// Interactive state for the r10n home launcher and command palette dialog.
+pub struct LauncherState {
+    pub catalog: Vec<r10n.registry.AutomationMeta>,
+    pub recent: Vec<str>,
+    pub query: str,
+    pub dialog_open: bool,
+    pub quit_confirm: bool,
+    pub quit_choice: u64 = 0,
+    pub selected_idx: u64,
+    pub expanded_cats: Set<str>,
+    pub cwd: str,
+    pub prefs: Prefs,
+    pub chosen_id: Option<str>,
+    pub cancelled: bool,
+    pub message: str = "",
+}
+
+/// Messages produced by launcher key and pointer interactions.
+pub enum LauncherMsg {
+    OpenDialog,
+    CloseDialog,
+    Select(str),
+    ToggleCat(str),
+    MoveUp,
+    MoveDown,
+    RequestQuit,
+    ConfirmQuit,
+    CancelQuit,
+    TypeChar(u32),
+    Backspace,
+    Noop,
+}
+
+/// One visible row in the collapsible command-palette tree.
+pub struct TreeRow {
+    pub is_group: bool,
+    pub category: str,
+    pub description: str,
+    pub count: u64,
+    pub expanded: bool,
+    pub id: str,
+    pub title: str,
+    pub entry_desc: str,
+    pub last: bool,
+    pub score: i64,
+}
+
+priv fn category_description(cat: str) -> str {
+    match cat {
+        "Design" => "Images, logos, video, colors, and fonts",
+        "Documents" => "PDF templates and Markdown publishing",
+        "Network" => "Email delivery and router SMS",
+        "Utilities" => "Contacts, batch rename, and CSV checks",
+        _ => "",
+    }
+}
+
+priv fn normalized_category(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { "Utilities" } else { trimmed }
+}
+
+/// Normalizes the launcher search query (trimmed, lowercase, leading `/` removed).
+pub fn launcher_search_query(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower.starts_with("/") {
+        lower[1..lower.len()].trim()
+    } else {
+        lower
+    }
+}
+
+/// Creates a fresh `LauncherState` initialized with catalog, recents, cwd, and prefs.
+pub fn new_launcher_state(
+    catalog: Vec<r10n.registry.AutomationMeta>,
+    recent: Vec<str>,
+    cwd: str,
+    prefs: Prefs,
+) -> LauncherState {
+    LauncherState {
+        catalog: catalog.clone(),
+        recent: recent.clone(),
+        query: "",
+        dialog_open: false,
+        quit_confirm: false,
+        quit_choice: 0,
+        selected_idx: 0,
+        expanded_cats: Set.new(),
+        cwd: cwd.clone(),
+        prefs,
+        chosen_id: .None,
+        cancelled: false,
+        message: "",
+    }
+}
+
+/// Scores an automation entry against a normalized query using substring + `pkg/fuzzy`.
+/// Returns `.Some(score)` when matched (higher is better), `.None` otherwise.
+pub fn score_automation(meta: r10n.registry.AutomationMeta, query: str) -> Option<i64> {
+    if query.is_empty() {
+        return .Some(0i64)
+    }
+    let cat = normalized_category(meta.category)
+    let roles_joined = std.text.join(meta.roles, " ")
+    let hay = std.text.ascii_lower_str("${meta.id} ${meta.title} ${meta.description} $cat $roles_joined")
+    if hay.contains(query) {
+        let bonus: i64 = if std.text.ascii_lower_str(meta.id).contains(query) {
+            2000i64
+        } else if std.text.ascii_lower_str(meta.title).contains(query) {
+            1000i64
+        } else {
+            500i64
+        }
+        return .Some(bonus)
+    }
+    let m = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+    let qb: [u8] = query
+    let tb: [u8] = "${meta.id} ${meta.title} $cat"
+    match m.score_only(qb, tb) {
+        .Some(sc) => .Some(sc),
+        .None => .None,
+    }
+}
+
+/// Builds the flattened visible tree rows for the command dialog.
+/// When `query` is non-empty, matching categories auto-expand.
+pub fn launcher_tree_rows(s: LauncherState) -> Vec<TreeRow> {
+    if !s.dialog_open {
+        return []
+    }
+    let q = launcher_search_query(s.query)
+    let cat_order: Vec<str> = []
+    let by_cat: Map<str, Vec<(r10n.registry.AutomationMeta, i64)>> = Map.new()
+    for i in 0..s.catalog.len() {
+        let meta = s.catalog[i]
+        if score_automation(meta, q) is .Some(sc) {
+            let cat = normalized_category(meta.category)
+            if !by_cat.contains(cat) {
+                cat_order.push(cat.clone())
+                by_cat.insert(cat.clone(), [])
+            }
+            let bucket = by_cat.lookup(cat) ?? []
+            bucket.push((meta.clone(), sc))
+            by_cat.insert(cat.clone(), bucket)
+        }
+    }
+    let rows: Vec<TreeRow> = []
+    for c_idx in 0..cat_order.len() {
+        let cat = cat_order[c_idx]
+        let items = by_cat.lookup(cat) ?? []
+        let expanded = !q.is_empty() || s.expanded_cats.contains(cat)
+        rows.push(TreeRow {
+            is_group: true,
+            category: cat.clone(),
+            description: category_description(cat),
+            count: items.len(),
+            expanded,
+            id: "",
+            title: "",
+            entry_desc: "",
+            last: false,
+            score: 0i64,
+        })
+        if expanded {
+            for j in 0..items.len() {
+                let (meta, sc) = items[j]
+                rows.push(TreeRow {
+                    is_group: false,
+                    category: cat.clone(),
+                    description: "",
+                    count: 0,
+                    expanded: false,
+                    id: meta.id.clone(),
+                    title: meta.title.clone(),
+                    entry_desc: meta.description.clone(),
+                    last: j + 1 == items.len(),
+                    score: sc,
+                })
+            }
+        }
+    }
+    rows
+}
+
+priv fn is_row_selectable(rows: Vec<TreeRow>, idx: u64, searching: bool) -> bool {
+    if idx >= rows.len() {
+        return false
+    }
+    if searching {
+        !rows[idx].is_group
+    } else {
+        true
+    }
+}
+
+priv fn first_selectable_row(rows: Vec<TreeRow>, searching: bool) -> u64 {
+    for i in 0..rows.len() {
+        if is_row_selectable(rows, i, searching) {
+            return i
+        }
+    }
+    0
+}
+
+priv fn recent_automations(s: LauncherState) -> Vec<r10n.registry.AutomationMeta> {
+    let out: Vec<r10n.registry.AutomationMeta> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..s.recent.len() {
+        let id = s.recent[i]
+        if seen.contains(id) {
+            continue
+        }
+        for j in 0..s.catalog.len() {
+            if s.catalog[j].id == id {
+                out.push(s.catalog[j].clone())
+                let _ = seen.insert(id.clone())
+                break
+            }
+        }
+        if out.len() == 5 {
+            break
+        }
+    }
+    out
+}
+
+priv fn remove_last_char(s: str) -> str {
+    let n = s.len()
+    if n == 0 {
+        return ""
+    }
+    let cut = s.floor_char_boundary(n - 1)
+    s[0..cut].clone()
+}
+
+/// Applies a `LauncherMsg` to `s` and returns the next `tui.Action`.
+pub fn update_launcher(mut s: LauncherState, msg: LauncherMsg) -> tui.Action {
+    match msg {
+        .OpenDialog => {
+            s.dialog_open = true
+            s.message = ""
+            let rows = launcher_tree_rows(s)
+            s.selected_idx = first_selectable_row(rows, !launcher_search_query(s.query).is_empty())
+            .Redraw
+        },
+        .CloseDialog => {
+            s.dialog_open = false
+            s.query = ""
+            s.expanded_cats = Set.new()
+            s.selected_idx = 0
+            s.message = ""
+            .Redraw
+        },
+        .Select(id) => {
+            s.chosen_id = .Some(id.clone())
+            .Quit
+        },
+        .ToggleCat(cat) => {
+            if s.expanded_cats.contains(cat) {
+                let _ = s.expanded_cats.remove(cat)
+            } else {
+                let _ = s.expanded_cats.insert(cat.clone())
+            }
+            .Redraw
+        },
+        .MoveUp => {
+            if s.quit_confirm {
+                s.quit_choice = 0
+                return .Redraw
+            }
+            let rows = launcher_tree_rows(s)
+            let searching = !launcher_search_query(s.query).is_empty()
+            if rows.len() == 0 {
+                return .None
+            }
+            let next = s.selected_idx
+            while next > 0 {
+                next -= 1
+                if is_row_selectable(rows, next, searching) {
+                    s.selected_idx = next
+                    break
+                }
+            }
+            .Redraw
+        },
+        .MoveDown => {
+            if s.quit_confirm {
+                s.quit_choice = 1
+                return .Redraw
+            }
+            let rows = launcher_tree_rows(s)
+            let searching = !launcher_search_query(s.query).is_empty()
+            if rows.len() == 0 {
+                return .None
+            }
+            let next = s.selected_idx
+            while next + 1 < rows.len() {
+                next += 1
+                if is_row_selectable(rows, next, searching) {
+                    s.selected_idx = next
+                    break
+                }
+            }
+            .Redraw
+        },
+        .RequestQuit => {
+            if s.quit_confirm {
+                s.cancelled = true
+                return .Quit
+            }
+            s.quit_confirm = true
+            s.quit_choice = 0
+            .Redraw
+        },
+        .ConfirmQuit => {
+            s.cancelled = true
+            .Quit
+        },
+        .CancelQuit => {
+            s.quit_confirm = false
+            s.quit_choice = 0
+            .Redraw
+        },
+        .TypeChar(cp) => {
+            if s.quit_confirm {
+                if cp == 121u32 || cp == 89u32 {
+                    s.cancelled = true
+                    return .Quit
+                }
+                if cp == 110u32 || cp == 78u32 {
+                    s.quit_confirm = false
+                    return .Redraw
+                }
+                return .None
+            }
+            if !s.dialog_open {
+                s.dialog_open = true
+                if cp != 47u32 {
+                    std.text.push_scalar(mut s.query, cp)
+                }
+            } else {
+                std.text.push_scalar(mut s.query, cp)
+            }
+            s.message = ""
+            let rows = launcher_tree_rows(s)
+            s.selected_idx = first_selectable_row(rows, !launcher_search_query(s.query).is_empty())
+            .Redraw
+        },
+        .Backspace => {
+            if s.dialog_open && !s.query.is_empty() {
+                s.query = remove_last_char(s.query)
+                s.message = ""
+                let rows = launcher_tree_rows(s)
+                s.selected_idx = first_selectable_row(rows, !launcher_search_query(s.query).is_empty())
+                .Redraw
+            } else {
+                .None
+            }
+        },
+        .Noop => .None,
+    }
+}
+
+/// Handles a raw `terminal.Event` for the launcher state machine.
+pub fn handle_launcher_key(mut s: LauncherState, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE {
+        return .None
+    }
+    let m = mods & (terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER)
+    let is_ctrl = (m & terminal.MOD_CTRL) != 0
+    if is_ctrl && (code == 99u32 || code == 67u32 || code == 100u32 || code == 68u32) {
+        return update_launcher(mut s, .RequestQuit)
+    }
+    if s.quit_confirm {
+        if code == terminal.KEY_ESCAPE || code == 110u32 || code == 78u32 {
+            return update_launcher(mut s, .CancelQuit)
+        }
+        if code == 121u32 || code == 89u32 {
+            return update_launcher(mut s, .ConfirmQuit)
+        }
+        if code == terminal.KEY_LEFT || code == 104u32 {
+            s.quit_choice = 0
+            return .Redraw
+        }
+        if code == terminal.KEY_RIGHT || code == terminal.KEY_TAB || code == 108u32 {
+            s.quit_choice = 1
+            return .Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            if s.quit_choice == 1 {
+                return update_launcher(mut s, .ConfirmQuit)
+            }
+            return update_launcher(mut s, .CancelQuit)
+        }
+        return .None
+    }
+    if !s.dialog_open {
+        if (is_ctrl && (code == 112u32 || code == 80u32)) || code == 47u32 {
+            return update_launcher(mut s, .OpenDialog)
+        }
+        if code == terminal.KEY_ESCAPE {
+            s.message = ""
+            return .Redraw
+        }
+        if m == 0 && code >= 32u32 && code < 127u32 {
+            return update_launcher(mut s, .TypeChar(code))
+        }
+        return .None
+    }
+    let rows = launcher_tree_rows(s)
+    let searching = !launcher_search_query(s.query).is_empty()
+    if code == terminal.KEY_ESCAPE {
+        return update_launcher(mut s, .CloseDialog)
+    }
+    if code == terminal.KEY_UP || (code == terminal.KEY_TAB && (m & terminal.MOD_SHIFT) != 0) {
+        return update_launcher(mut s, .MoveUp)
+    }
+    if code == terminal.KEY_DOWN || code == terminal.KEY_TAB {
+        return update_launcher(mut s, .MoveDown)
+    }
+    if code == terminal.KEY_BACKSPACE {
+        return update_launcher(mut s, .Backspace)
+    }
+    if code == terminal.KEY_RIGHT && !searching && rows.len() > 0 {
+        let idx = if s.selected_idx < rows.len() { s.selected_idx } else { rows.len() - 1 }
+        let row = rows[idx]
+        if row.is_group {
+            if !row.expanded {
+                let _ = s.expanded_cats.insert(row.category.clone())
+            } else if idx + 1 < rows.len() && !rows[idx + 1].is_group {
+                s.selected_idx = idx + 1
+            }
+            return .Redraw
+        }
+        return .None
+    }
+    if code == terminal.KEY_LEFT && !searching && rows.len() > 0 {
+        let idx = if s.selected_idx < rows.len() { s.selected_idx } else { rows.len() - 1 }
+        let row = rows[idx]
+        if row.is_group {
+            if row.expanded {
+                let _ = s.expanded_cats.remove(row.category)
+            }
+            return .Redraw
+        }
+        let p = idx
+        while p > 0 {
+            p -= 1
+            if rows[p].is_group && rows[p].category == row.category {
+                s.selected_idx = p
+                break
+            }
+        }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if rows.len() == 0 {
+            s.message = "No matching automations. Try another search."
+            return .Redraw
+        }
+        let idx = if s.selected_idx < rows.len() { s.selected_idx } else { rows.len() - 1 }
+        let row = rows[idx]
+        if row.is_group {
+            return update_launcher(mut s, .ToggleCat(row.category.clone()))
+        }
+        return update_launcher(mut s, .Select(row.id.clone()))
+    }
+    if (m == 0 || m == terminal.MOD_SHIFT) && code >= 32u32 && code < 127u32 {
+        return update_launcher(mut s, .TypeChar(code))
+    }
+    .None
+}
+
+/// Renders the r10n launcher home screen, optional command dialog, or quit confirmation modal.
+pub fn draw_launcher(s: LauncherState, mut v: tui.View<LauncherMsg>) {
+    let vw = v.width().to_u64()
+    let vh = v.height().to_u64()
+    let content_w = if vw > 2 { vw - 2 } else { 1 }
+    let palette = s.prefs.palette
+    let fg = palette_fg(palette)
+    let chrome = palette_chrome(palette)
+    let accent = palette_accent(palette)
+    let on_accent = palette_on_accent(palette)
+    let panel = palette_panel(palette)
+    let surface = palette_surface(palette)
+
+    v.col(width: .Fill, height: .Fill, background: surface) { mut v =>
+        // Top header bar (r10n \__\ v0.18.0)
+        let ver_label = "v${r10n.version.VERSION}"
+        let name = "r10n"
+        let top_used = name.len() + ver_label.len() + 2
+        v.col(width: .Fill, padding: .x(1)) { mut v =>
+            if content_w > top_used + 1 {
+                let h_top = hatch_line(content_w - top_used, 0)
+                v.row(width: .Fill, gap: 1) { mut v =>
+                    v.text(name, foreground: fg, bold: true)
+                    v.text(h_top, foreground: accent)
+                    v.text(ver_label, foreground: chrome)
+                }
+            } else {
+                v.row(width: .Fill, gap: 1) { mut v =>
+                    v.text(name, foreground: fg, bold: true)
+                    v.text(ver_label, foreground: chrome)
+                }
+            }
+            if vh >= 14 {
+                let logo_lines = brand_logo_lines(content_w)
+                for i in 0..logo_lines.len() {
+                    v.text(logo_lines[i], foreground: accent)
+                }
+            }
+            if !s.cwd.is_empty() {
+                let max_loc = if content_w > 8 { content_w - 8 } else { 1 }
+                let loc = ui.tokens.fit(sanitize_path_label(s.cwd), max_loc, .Right)
+                let loc_w = ui.tokens.str_width_with(loc, .Unicode)
+                let fill = if content_w > loc_w + 1 { content_w - loc_w - 1 } else { 1 }
+                let h_loc = hatch_line(fill, 0)
+                v.row(width: .Fill, gap: 1) { mut v =>
+                    v.text_untrusted(loc, foreground: chrome)
+                    v.text(h_loc, foreground: accent)
+                }
+            }
+        }
+
+        // Home body
+        v.spacer(.fixed(1), .Fill)
+        v.col(width: .Fill, padding: .x(1), gap: 1) { mut v =>
+            let recents = recent_automations(s)
+            if recents.len() > 0 && vh >= 10 {
+                let id_w: u64 = 16
+                v.col(width: .Fill, align: .Center) { mut v =>
+                    v.text("Recent", foreground: chrome)
+                    for i in 0..recents.len() {
+                        let meta = recents[i]
+                        let slash_id = ui.tokens.fit("/${r10n.events.safe_text(meta.id)}", id_w, .Right)
+                        let padded = pad_cols(slash_id, id_w)
+                        v.row(gap: 1) { mut v =>
+                            v.text("●", foreground: accent)
+                            v.text_untrusted(padded, foreground: chrome)
+                            v.text_untrusted(r10n.events.safe_text(meta.title), foreground: fg)
+                            v.on_click(LauncherMsg.Select(meta.id.clone()))
+                        }
+                    }
+                }
+            }
+            v.row(width: .Fill, gap: 0) { mut v =>
+                v.text("› ", foreground: chrome)
+                v.text_untrusted(s.query, foreground: fg)
+            }
+            if vh >= 14 {
+                let deco_w = if content_w / 2 > 44 {
+                    44u64
+                } else if content_w / 2 < 16 {
+                    content_w
+                } else {
+                    content_w / 2
+                }
+                v.col(width: .Fill, align: .Center) { mut v =>
+                    v.text(hatch_line(deco_w, 0), foreground: accent)
+                    v.text(hatch_line(deco_w, 1), foreground: accent)
+                }
+            }
+            v.row(width: .Fill, justify: .Center) { mut v =>
+                v.text("/ commands · ctrl+c quit", foreground: chrome)
+            }
+        }
+    }
+
+    // Command palette overlay
+    if s.dialog_open && !s.quit_confirm {
+        let dlg_w_u64 = if vw > 6 { vw - 6 } else { vw }
+        let dlg_w_capped = if dlg_w_u64 > 72 { 72u64 } else if dlg_w_u64 < 24 { vw } else { dlg_w_u64 }
+        let inner_w = if dlg_w_capped > 4 { dlg_w_capped - 4 } else { 10 }
+        let rows = launcher_tree_rows(s)
+        let searching = !launcher_search_query(s.query).is_empty()
+        let limit: u64 = if vh > 8 {
+            let avail = vh - 8
+            if avail > 11 { 11u64 } else { avail }
+        } else {
+            1u64
+        }
+        let active = if rows.len() == 0 {
+            0u64
+        } else if s.selected_idx < rows.len() {
+            s.selected_idx
+        } else {
+            rows.len() - 1
+        }
+        let start = if active + 1 > limit { active + 1 - limit } else { 0u64 }
+        let end = if start + limit < rows.len() { start + limit } else { rows.len() }
+
+        v.overlay(
+            "cmd_dialog",
+            width: .fixed(dlg_w_capped.to_u16()),
+            height: .Hug,
+            anchor: .Center,
+            background: surface,
+            border: .Rounded,
+            border_color: accent,
+            padding: .x(1),
+            backdrop: true,
+            trap_focus: true,
+        ) { mut v =>
+            v.on_backdrop_click(LauncherMsg.CloseDialog)
+            let heading = "Automations"
+            let h_fill = if inner_w > heading.len() + 1 { inner_w - heading.len() - 1 } else { 0 }
+            v.row(width: .Fill, gap: 1) { mut v =>
+                v.text(heading, foreground: accent, bold: true)
+                if h_fill > 0 {
+                    v.text(hatch_line(h_fill, 0), foreground: accent)
+                }
+            }
+            v.row(width: .Fill, gap: 0) { mut v =>
+                v.text("› ", foreground: chrome)
+                v.text_untrusted(s.query, foreground: fg)
+            }
+            v.spacer(.fixed(1), .fixed(1))
+            if rows.len() == 0 {
+                v.text("No matching automations.", foreground: chrome)
+            } else {
+                let id_w: u64 = 16
+                for idx in start..end {
+                    let row = rows[idx]
+                    let focused = idx == active && is_row_selectable(rows, idx, searching)
+                    let prefix = if focused { "❯ " } else { "  " }
+                    if row.is_group {
+                        let marker = if row.expanded { "▾" } else { "▸" }
+                        let line = "$prefix$marker ${r10n.events.safe_text(row.category)} (${row.count})"
+                        if !row.expanded && !row.description.is_empty() && inner_w >= 46 {
+                            line.push("  ${r10n.events.safe_text(row.description)}")
+                        }
+                        let fitted = ui.tokens.fit(line, inner_w, .Right)
+                        v.row(
+                            width: .Fill,
+                            background: if focused { accent } else { surface },
+                        ) { mut v =>
+                            v.text_untrusted(
+                                fitted,
+                                foreground: if focused { on_accent } else { fg },
+                                bold: focused,
+                            )
+                            v.on_click(LauncherMsg.ToggleCat(row.category.clone()))
+                        }
+                    } else {
+                        let branch = if row.last { "└─ " } else { "├─ " }
+                        let slash_id = ui.tokens.fit("/${r10n.events.safe_text(row.id)}", id_w, .Right)
+                        let id_col = pad_cols(slash_id, id_w)
+                        let line = "$prefix  $branch$id_col  ${r10n.events.safe_text(row.title)}"
+                        if inner_w >= 60 && !row.entry_desc.is_empty() {
+                            line.push("  ${r10n.events.safe_text(row.entry_desc)}")
+                        }
+                        let fitted = ui.tokens.fit(line, inner_w, .Right)
+                        v.row(
+                            width: .Fill,
+                            background: if focused { accent } else { surface },
+                        ) { mut v =>
+                            v.text_untrusted(
+                                fitted,
+                                foreground: if focused { on_accent } else { fg },
+                                bold: focused,
+                            )
+                            v.on_click(LauncherMsg.Select(row.id.clone()))
+                        }
+                    }
+                }
+                if rows.len() > limit {
+                    v.text("${active + 1} of ${rows.len()} items", foreground: chrome)
+                }
+            }
+            if !s.message.is_empty() {
+                v.text_untrusted(s.message, foreground: chrome)
+            }
+            let help = if searching {
+                if inner_w < 56 { "↑/↓ · enter · esc" } else { "↑/↓ choose · enter open · esc close" }
+            } else {
+                if inner_w < 56 { "↑/↓ · →/← · enter · esc" } else { "↑/↓ move · →/enter expand · ← collapse · esc close" }
+            }
+            v.row(width: .Fill, justify: .Center) { mut v =>
+                v.text(help, foreground: chrome)
+            }
+        }
+    }
+
+    // Quit confirmation modal
+    if s.quit_confirm {
+        let box_w_raw = if vw > 8 { vw - 8 } else { vw }
+        let box_w = if box_w_raw > 48 { 48u64 } else if box_w_raw < 28 { vw } else { box_w_raw }
+        let inner_w = if box_w > 4 { box_w - 4 } else { 16 }
+        let title = if inner_w < 40 { "Quit r10n?" } else { "Are you sure you want to quit?" }
+        let hint = if inner_w < 40 { "ctrl+c twice to quit." } else { "To quit without confirmation press ctrl+c twice." }
+        v.overlay(
+            "quit_modal",
+            width: .fixed(box_w.to_u16()),
+            height: .Hug,
+            anchor: .Center,
+            background: surface,
+            border: .Rounded,
+            border_color: accent,
+            padding: .x(1),
+            gap: 1,
+            backdrop: true,
+            trap_focus: true,
+        ) { mut v =>
+            v.on_backdrop_click(LauncherMsg.CancelQuit)
+            v.row(width: .Fill, justify: .Center) { mut v =>
+                v.text(title, foreground: fg, bold: true)
+            }
+            v.row(width: .Fill, justify: .Center, gap: 2) { mut v =>
+                v.button(
+                    "quit_no",
+                    "No",
+                    LauncherMsg.CancelQuit,
+                    foreground: if s.quit_choice == 0 { on_accent } else { fg },
+                    background: if s.quit_choice == 0 { accent } else { panel },
+                    bold: s.quit_choice == 0,
+                )
+                v.button(
+                    "quit_yes",
+                    "Yes",
+                    LauncherMsg.ConfirmQuit,
+                    foreground: if s.quit_choice == 1 { on_accent } else { fg },
+                    background: if s.quit_choice == 1 { accent } else { panel },
+                    bold: s.quit_choice == 1,
+                )
+            }
+            v.row(width: .Fill, justify: .Center) { mut v =>
+                v.text(hint, foreground: chrome)
+            }
+        }
+    }
+}
+
+/// 68-column framed wordmark printed when closing the interactive launcher.
+pub fn exit_banner(_prefs: Prefs) -> str {
+    let width: u64 = 68
+    let name = "r10n"
+    let ver = "v${r10n.version.VERSION}"
+    let gap = if width > name.len() + ver.len() + 2 {
+        width - name.len() - ver.len() - 2
+    } else {
+        1u64
+    }
+    let out = " $name ${hatch_line(gap, 0)} $ver\n"
+    let logo_lines = brand_logo_lines(width)
+    for i in 0..logo_lines.len() {
+        out.push(" ${logo_lines[i]}\n")
+    }
+    out.push(" ${hatch_line(width, 0)}\n")
+    out.push("\n")
+    out.push("   Thanks for using r10n.")
+    out
+}
+
+/// Accessible linear role -> automation picker fallback.
+pub fn pick_accessible(
+    catalog: Vec<r10n.registry.AutomationMeta>,
+) -> Option<str> needs { std.sys.Stdio } {
+    let reader = LineReader.new()
+    let cat_order: Vec<str> = []
+    let by_cat: Map<str, Vec<r10n.registry.AutomationMeta>> = Map.new()
+    for i in 0..catalog.len() {
+        let meta = catalog[i]
+        let cat = normalized_category(meta.category)
+        if !by_cat.contains(cat) {
+            cat_order.push(cat.clone())
+            by_cat.insert(cat.clone(), [])
+        }
+        let items = by_cat.lookup(cat) ?? []
+        items.push(meta.clone())
+        by_cat.insert(cat.clone(), items)
+    }
+    write_err("${r10n.brand.banner(true)}\n")
+    loop {
+        write_err("\nChoose a category:\n")
+        for i in 0..cat_order.len() {
+            let cat = cat_order[i]
+            let items = by_cat.lookup(cat) ?? []
+            let desc = category_description(cat)
+            if desc.is_empty() {
+                write_err("${i + 1}. $cat (${items.len()})\n")
+            } else {
+                write_err("${i + 1}. $cat (${items.len()}) — $desc\n")
+            }
+        }
+        let cat_line = prompt_line_with(mut reader, "Category number (or q to quit): ")
+        let .Some(raw_cat) = cat_line else { return .None }
+        let trimmed_cat = raw_cat.trim()
+        if trimmed_cat == "q" || trimmed_cat == "quit" {
+            return .None
+        }
+        let cat_num = try {
+            std.num.parse_u64(trimmed_cat)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        if cat_num < 1 || cat_num > cat_order.len() {
+            write_err("Choose a number from the list.\n")
+            continue
+        }
+        let cat = cat_order[cat_num - 1]
+        let items = by_cat.lookup(cat) ?? []
+        loop {
+            write_err("\n$cat:\n")
+            for j in 0..items.len() {
+                let m = items[j]
+                write_err("${j + 1}. ${m.id} · ${m.title} — ${m.description}\n")
+            }
+            write_err("${items.len() + 1}. Back to categories\n")
+            let item_line = prompt_line_with(mut reader, "Automation number (or b back, q quit): ")
+            let .Some(raw_item) = item_line else { return .None }
+            let trimmed_item = raw_item.trim()
+            if trimmed_item == "q" || trimmed_item == "quit" {
+                return .None
+            }
+            if trimmed_item == "b" {
+                break
+            }
+            let item_num = try {
+                std.num.parse_u64(trimmed_item)?
+            } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if item_num == items.len() + 1 {
+                break
+            }
+            if item_num >= 1 && item_num <= items.len() {
+                return .Some(items[item_num - 1].id.clone())
+            }
+            write_err("Choose a number from the list.\n")
+        }
+    }
+}
+
+/// Runs the interactive automation launcher (full-screen `pkg/tui` or accessible numbered prompt).
+/// Returns the selected automation ID, or `.None` if the user quit.
+pub fn run_picker(
+    catalog: Vec<r10n.registry.AutomationMeta>,
+    doc: r10n.settings.Document,
+    prefs: Prefs,
+) -> Option<str> needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    if prefs.accessible {
+        return pick_accessible(catalog)
+    }
+    let cwd = current_location()
+    let state = new_launcher_state(catalog, doc.recent_automations, cwd, prefs)
+    let config = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, title: "r10n" }
+    let caps = terminal.caps_from_env()
+    let host = tui.open_host(config)
+    defer { let _ = host.close() }
+    let ws = host.size()
+    let init_cols = if ws.ws_col > 0 { ws.ws_col } else { 80u16 }
+    let init_rows = if ws.ws_row > 0 { ws.ws_row } else { 24u16 }
+    let rt = tui.Runtime.new<LauncherMsg>(init_cols, init_rows, palette_to_ui_theme(prefs.palette), caps, config)
+    rt.set_theme(r10n_tui_theme(prefs.palette, caps.color))
+    rt.note_host_size(ws)
+    let wch = terminal.WakeChannel.open()
+    defer wch.close()
+    let scratch: [u8; 256] = [0; 256]
+    let events: Vec<terminal.Event> = []
+    let running = true
+    while running {
+        let _ = rt.render(host.now()) { mut v => draw_launcher(state, mut v) }
+        let _ = rt.flush(mut host)
+        let ready = rt.poll_host(mut host, wch, rt.keys.deadline, mut scratch)
+        if ready < 0 {
+            break
+        }
+        events.clear()
+        rt.step_bytes([], host.now(), mut events)
+        for ei in 0..events.len() {
+            let ev = events[ei]
+            let act = handle_launcher_key(mut state, ev)
+            if act == .Quit {
+                running = false
+                break
+            }
+            if rt.route_event(ev) is .Some(msg_idx) {
+                let mi = msg_idx.to_u64()
+                if mi < rt.view.msgs.len() {
+                    let m_act = update_launcher(mut state, rt.view.msgs[mi].clone())
+                    if m_act == .Quit {
+                        running = false
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if state.chosen_id is .None {
+        write_err("${exit_banner(prefs)}\n")
+    }
+    state.chosen_id
+}
