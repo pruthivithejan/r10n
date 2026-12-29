@@ -1,0 +1,898 @@
+namespace r10n.automations.video
+
+/// Error raised when video slide preparation or encoding fails.
+@derive(std.Eq)
+pub struct VideoError {
+    pub message: str,
+}
+
+impl std.Show for VideoError {
+    fn show(e: VideoError, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+/// Specification passed to `VideoEncoder.encode`.
+pub struct EncodeSpec {
+    pub slides: Vec<str>,
+    pub output_file: str,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub duration: f64,
+    pub fade: f64,
+    pub crf: u32,
+}
+
+/// One discovered image or PDF asset.
+pub struct Asset {
+    pub path: str,
+    pub relative_name: str,
+    pub name: str,
+    pub is_pdf: bool,
+    pub pages: u64,
+}
+
+/// One ordered asset reference with an optional PDF page selection.
+pub struct SlideRef {
+    pub asset: Asset,
+    pub page_spec: str,
+}
+
+/// One expanded slide (an image or a single 1-based PDF page).
+pub struct Slide {
+    pub path: str,
+    pub name: str,
+    pub is_pdf: bool,
+    pub page: u64,
+}
+
+/// Video encoding backend service.
+pub service VideoEncoder {
+    fn encode(spec: EncodeSpec) fails { VideoError }
+}
+
+priv fn fmt_f64_3(v: f64) -> str {
+    let scaled = std.f64.round(v * 1000.0).to_i64()
+    let neg = scaled < 0i64
+    let abs_v = if neg { -scaled } else { scaled }.to_u64()
+    let whole = abs_v / 1000u64
+    let frac = abs_v % 1000u64
+    let frac_s = if frac < 10u64 {
+        "00${frac}"
+    } else if frac < 100u64 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    if neg {
+        "-${whole}.${frac_s}"
+    } else {
+        "${whole}.${frac_s}"
+    }
+}
+
+/// Builds the ffmpeg argument vector for encoding pre-rendered PNG slide files to H.264 MP4.
+pub fn build_ffmpeg_args(spec: EncodeSpec) -> Vec<str> fails { VideoError } {
+    let n = spec.slides.len()
+    if n == 0u64 {
+        fail VideoError { message: "cannot encode video with zero slides" }
+    }
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error"]
+    let dur_str = fmt_f64_3(spec.duration)
+    for slide_path in spec.slides {
+        args.push("-loop")
+        args.push("1")
+        args.push("-t")
+        args.push(dur_str.clone())
+        args.push("-i")
+        args.push(slide_path.clone())
+    }
+
+    let filter = std.bytes.Bytes.new()
+    for i in 0..n {
+        filter.push_str("[")
+        filter.push_u64(i)
+        filter.push_str(":v]fps=")
+        filter.push_u64(spec.fps.to_u64())
+        filter.push_str(",format=yuv420p,setsar=1[v")
+        filter.push_u64(i)
+        filter.push_str("];")
+    }
+
+    let use_fade = spec.fade > 0.0 && n > 1u64
+    let out_label = if use_fade {
+        let fade_d = std.f64.min(spec.fade, spec.duration * 0.5)
+        let fade_s = fmt_f64_3(fade_d)
+        let step = spec.duration - fade_d
+        let prev = "v0"
+        for i in 1..n {
+            let offset = step * i.to_f64()
+            let cur_out = "x${i}"
+            filter.push_str("[${prev}][v${i}]xfade=transition=fade:duration=${fade_s}:offset=${fmt_f64_3(offset)}[${cur_out}]")
+            if i + 1u64 < n {
+                filter.push_str(";")
+            }
+            prev = cur_out
+        }
+        prev
+    } else {
+        for i in 0..n {
+            filter.push_str("[v${i}]")
+        }
+        filter.push_str("concat=n=${n}:v=1:a=0[vout]")
+        "vout"
+    }
+
+    let filter_str = filter.to_str() catch { std.Malformed { .. } => "" }
+    args.push("-filter_complex")
+    args.push(filter_str)
+    args.push("-map")
+    args.push("[${out_label}]")
+    args.push("-an")
+    args.push("-c:v")
+    args.push("libx264")
+    args.push("-preset")
+    args.push("medium")
+    args.push("-crf")
+    args.push("${spec.crf}")
+    args.push("-r")
+    args.push("${spec.fps}")
+    args.push("-pix_fmt")
+    args.push("yuv420p")
+    args.push("-movflags")
+    args.push("+faststart")
+    args.push(spec.output_file.clone())
+    args
+}
+
+/// Live `VideoEncoder` invoking system `ffmpeg`.
+pub layer VideoEncoder.Live: VideoEncoder needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    fn encode(spec: EncodeSpec) fails { VideoError } {
+        let ffmpeg = match r10n.deps.find_tool("ffmpeg") {
+            .Some(p) => p,
+            .None => fail VideoError { message: "ffmpeg not found in PATH or standard tool directories" },
+        }
+        let args = build_ffmpeg_args(spec)?
+        let cmd = std.sys.command(ffmpeg)
+        cmd.args = args
+        let _out = try {
+            std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.IoError { .. } => fail VideoError { message: "failed to launch ffmpeg" },
+            std.sys.Nonzero { .. } => fail VideoError { message: "ffmpeg exited with non-zero status" },
+        }
+    }
+}
+
+/// Hermetic mock `VideoEncoder` that succeeds immediately for unit tests.
+pub layer VideoEncoder.Mock: VideoEncoder {
+    fn encode(spec: EncodeSpec) fails { VideoError } {
+        if spec.slides.is_empty() {
+            fail VideoError { message: "no slides supplied to mock encoder" }
+        }
+        if spec.width % 2u32 != 0u32 || spec.height % 2u32 != 0u32 {
+            fail VideoError { message: "dimensions must be even" }
+        }
+    }
+}
+
+priv fn ext_lower(name: str) -> str {
+    let ext = try {
+        std.path.extension_in(std.path.host_flavor(), name)?
+    } catch {
+        std.NotFound { .. } => "",
+    }
+    std.text.ascii_lower_str(ext)
+}
+
+priv fn file_stem(name: str) -> str {
+    let dot = name.len()
+    let has_dot = false
+    for i in 0..name.len() {
+        if name.byte(i) == 46u8 {
+            dot = i
+            has_dot = true
+        }
+    }
+    if has_dot && dot > 0u64 { name[0..dot].clone() } else { name.clone() }
+}
+
+priv fn is_image_ext(ext: str) -> bool {
+    match ext {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif" => true,
+        _ => false,
+    }
+}
+
+priv fn read_pdf_page_count(path: str) -> u64 needs { std.sys.Fs } fails { VideoError } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail VideoError { message: "could not read PDF: ${path}" },
+    }
+    let doc = try {
+        pdf.parse_doc(data.view_of())?
+    } catch {
+        e => fail VideoError { message: "could not parse PDF ${path}: ${pdf.format_pdf_error(e)}" },
+    }
+    try {
+        pdf.quick_page_count(data.view_of(), mut doc)?
+    } catch {
+        e => fail VideoError { message: "could not count PDF pages in ${path}: ${pdf.format_pdf_error(e)}" },
+    }
+}
+
+priv fn walk_assets(root: str, dir: str, recursive: bool, mut out: Vec<Asset>) needs { std.sys.Fs } fails { std.sys.IoError, VideoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(dir, entry.name)
+        if entry.kind == .Dir {
+            if recursive {
+                walk_assets(root, full, true, mut out)?
+            }
+            continue
+        }
+        if entry.kind != .File {
+            continue
+        }
+        let rel = std.path.relative(root, full).replace("\\", "/")
+        let ext = ext_lower(entry.name)
+        if is_image_ext(ext) {
+            out.push(Asset {
+                path: full,
+                relative_name: rel,
+                name: entry.name.clone(),
+                is_pdf: false,
+                pages: 1u64,
+            })
+        } else if ext == "pdf" {
+            let pages = read_pdf_page_count(full)?
+            out.push(Asset {
+                path: full,
+                relative_name: rel,
+                name: entry.name.clone(),
+                is_pdf: true,
+                pages,
+            })
+        }
+    }
+}
+
+/// Discovers supported images and PDFs in `directory`.
+pub fn discover_assets(directory: str, recursive: bool) -> Vec<Asset> needs { std.sys.Fs } fails { std.sys.IoError, VideoError } {
+    let out: Vec<Asset> = []
+    walk_assets(directory, directory, recursive, mut out)?
+    out.sort_by { a, b =>
+        let c = std.Ord.cmp(std.text.ascii_lower_str(a.relative_name), std.text.ascii_lower_str(b.relative_name))
+        if c == .Equal {
+            std.Ord.cmp(a.relative_name, b.relative_name)
+        } else {
+            c
+        }
+    }
+    out
+}
+
+priv fn is_page_fragment(token: str) -> bool {
+    let t = token.trim()
+    if t.is_empty() {
+        return false
+    }
+    let dash_count: u64 = 0u64
+    let digits_in_part: u64 = 0u64
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            digits_in_part += 1u64
+        } else if b == 45u8 && dash_count == 0u64 && digits_in_part > 0u64 {
+            dash_count += 1u64
+            digits_in_part = 0u64
+        } else {
+            return false
+        }
+    }
+    digits_in_part > 0u64
+}
+
+/// Splits an order specification such as `'cover.png;brand.pdf:1-3;logo.png'` into tokens.
+pub fn split_order_spec(order: str) -> Vec<str> {
+    let trimmed = order.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    if trimmed.contains(";") {
+        let out: Vec<str> = []
+        for part in trimmed.split(";") {
+            let p = part.trim()
+            if !p.is_empty() {
+                out.push(p)
+            }
+        }
+        return out
+    }
+    let parts: Vec<str> = []
+    for raw in trimmed.split(",") {
+        let p = raw.trim()
+        if !p.is_empty() {
+            parts.push(p)
+        }
+    }
+    if parts.len() <= 1u64 {
+        return parts
+    }
+    // Merge trailing page fragments like "brand.pdf:1, 3, 5-7" into one reference.
+    let merged: Vec<str> = []
+    for part in parts {
+        if merged.len() > 0u64 && is_page_fragment(part) && merged[merged.len() - 1u64].contains(":") {
+            let last_idx = merged.len() - 1u64
+            let updated = "${merged[last_idx]},${part}"
+            let _old = std.Vec.replace(mut merged, last_idx, move updated) ?? ""
+        } else {
+            merged.push(part.clone())
+        }
+    }
+    merged
+}
+
+/// Splits a token like `brand.pdf:1-3` into `(asset_ref, page_spec)`.
+pub fn split_slide_reference(token: str) -> (str, str) {
+    let t = token.trim()
+    let colon_idx = t.len()
+    let has_colon = false
+    for i in 0..t.len() {
+        if t.byte(i) == 58u8 {
+            colon_idx = i
+            has_colon = true
+        }
+    }
+    if has_colon {
+        let base = t[0..colon_idx].trim()
+        let pages = t[(colon_idx + 1u64)..t.len()].trim()
+        if !base.is_empty() && !pages.is_empty() {
+            return (base, pages)
+        }
+    }
+    (t, "")
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn resolve_asset(reference: str, assets: Vec<Asset>) -> Asset fails { r10n.registry.ValidationError } {
+    let text = reference.trim()
+    if text.is_empty() {
+        fail r10n.registry.ValidationError { message: "asset reference cannot be empty" }
+    }
+    if is_all_digits(text) {
+        let idx = std.num.parse_u64(text) catch {
+            _ => fail r10n.registry.ValidationError { message: "invalid asset index: ${text}" },
+        }
+        if idx < 1u64 || idx > assets.len() {
+            fail r10n.registry.ValidationError {
+                message: "asset number ${idx} is out of range (1-${assets.len()})",
+            }
+        }
+        return assets[idx - 1u64].clone()
+    }
+    let norm = std.text.ascii_lower_str(text.replace("\\", "/"))
+    let clean = if norm.starts_with("./") { norm[2..norm.len()].clone() } else { norm }
+
+    let hits: Vec<Asset> = []
+    for a in assets {
+        if std.text.ascii_lower_str(a.relative_name) == clean {
+            hits.push(a.clone())
+        }
+    }
+    if hits.is_empty() {
+        for a in assets {
+            if std.text.ascii_lower_str(a.name) == clean {
+                hits.push(a.clone())
+            }
+        }
+    }
+    if hits.is_empty() {
+        for a in assets {
+            if std.text.ascii_lower_str(file_stem(a.name)) == clean {
+                hits.push(a.clone())
+            }
+        }
+    }
+    if hits.is_empty() {
+        fail r10n.registry.ValidationError { message: "asset not found: ${reference}" }
+    }
+    if hits.len() > 1u64 {
+        fail r10n.registry.ValidationError { message: "asset name is ambiguous: ${reference}" }
+    }
+    hits[0].clone()
+}
+
+/// Parses a 1-based PDF page specification such as `1,3-5`, `all`, `*`, or empty.
+pub fn parse_page_selection(spec: str, total_pages: u64) -> Vec<u64> fails { r10n.registry.ValidationError } {
+    if total_pages == 0u64 {
+        fail r10n.registry.ValidationError { message: "PDF has no pages" }
+    }
+    let t = spec.trim()
+    let lower = std.text.ascii_lower_str(t)
+    if t.is_empty() || lower == "all" || t == "*" {
+        let all: Vec<u64> = []
+        for p in 1..=total_pages {
+            all.push(p)
+        }
+        return all
+    }
+    try {
+        let zero_based = pdf.parse_page_spec(t, total_pages)?
+        let one_based: Vec<u64> = []
+        for idx in zero_based {
+            one_based.push(idx + 1u64)
+        }
+        one_based
+    } catch {
+        e => fail r10n.registry.ValidationError {
+            message: "invalid page selection '${spec}': ${pdf.format_pdf_error(e)}",
+        },
+    }
+}
+
+/// Resolves an optional order string into expanded `Slide` entries.
+pub fn resolve_slides(order: str, assets: Vec<Asset>) -> Vec<Slide> fails { r10n.registry.ValidationError } {
+    let tokens = if order.trim().is_empty() {
+        let all: Vec<str> = []
+        for a in assets {
+            all.push(a.relative_name.clone())
+        }
+        all
+    } else {
+        split_order_spec(order)
+    }
+    if tokens.is_empty() {
+        fail r10n.registry.ValidationError { message: "select at least one image or PDF" }
+    }
+    let slides: Vec<Slide> = []
+    for tok in tokens {
+        let (base, page_spec) = split_slide_reference(tok)
+        let asset = resolve_asset(base, assets.clone())?
+        if !asset.is_pdf {
+            if !page_spec.is_empty() {
+                fail r10n.registry.ValidationError {
+                    message: "page numbers only apply to PDFs: ${asset.relative_name}",
+                }
+            }
+            slides.push(Slide {
+                path: asset.path,
+                name: asset.name,
+                is_pdf: false,
+                page: 0u64,
+            })
+        } else {
+            let pages = parse_page_selection(page_spec, asset.pages)?
+            for p in pages {
+                slides.push(Slide {
+                    path: asset.path.clone(),
+                    name: asset.name.clone(),
+                    is_pdf: true,
+                    page: p,
+                })
+            }
+        }
+    }
+    slides
+}
+
+/// Resolves canvas `(width, height)` from an aspect preset or explicit `WIDTHxHEIGHT` string.
+pub fn resolve_canvas(aspect: str, size: str) -> (u32, u32) fails { r10n.registry.ValidationError } {
+    let sz = size.trim()
+    if !sz.is_empty() {
+        let norm = std.text.ascii_lower_str(sz.replace("*", "x").replace(" ", ""))
+        let parts = norm.split("x")
+        if parts.len() != 2u64 {
+            fail r10n.registry.ValidationError { message: "size must look like 1080x1920" }
+        }
+        let w = std.num.parse_u64(parts[0]) catch {
+            _ => fail r10n.registry.ValidationError { message: "size must look like 1080x1920" },
+        }
+        let h = std.num.parse_u64(parts[1]) catch {
+            _ => fail r10n.registry.ValidationError { message: "size must look like 1080x1920" },
+        }
+        if w == 0u64 || h == 0u64 {
+            fail r10n.registry.ValidationError { message: "video width and height must be positive" }
+        }
+        let even_w = if w % 2u64 == 0u64 { w } else { w - 1u64 }
+        let even_h = if h % 2u64 == 0u64 { h } else { h - 1u64 }
+        if even_w < 2u64 || even_h < 2u64 {
+            fail r10n.registry.ValidationError { message: "video width and height must be at least 2" }
+        }
+        return (even_w.to_u32(), even_h.to_u32())
+    }
+
+    let key = std.text.ascii_lower_str(aspect.trim())
+    let mapped = match key {
+        "vertical" => "9:16",
+        "square" => "1:1",
+        "portrait" => "4:5",
+        "landscape" => "16:9",
+        _ => key,
+    }
+    match mapped {
+        "9:16" => return (1080u32, 1920u32),
+        "1:1" => return (1080u32, 1080u32),
+        "4:5" => return (1080u32, 1350u32),
+        "16:9" => return (1920u32, 1080u32),
+        _ => {},
+    }
+    let ratio_parts = mapped.split(":")
+    if ratio_parts.len() != 2u64 {
+        fail r10n.registry.ValidationError {
+            message: "unknown aspect ratio '${aspect}'; use 9:16, 1:1, 4:5, or 16:9",
+        }
+    }
+    let rw = std.num.parse_u64(ratio_parts[0]) catch {
+        _ => fail r10n.registry.ValidationError { message: "unknown aspect ratio '${aspect}'" },
+    }
+    let rh = std.num.parse_u64(ratio_parts[1]) catch {
+        _ => fail r10n.registry.ValidationError { message: "unknown aspect ratio '${aspect}'" },
+    }
+    if rw == 0u64 || rh == 0u64 {
+        fail r10n.registry.ValidationError { message: "unknown aspect ratio '${aspect}'" }
+    }
+    let w: u64 = 1080u64
+    let h = std.f64.round(w.to_f64() * rh.to_f64() / rw.to_f64()).to_u64()
+    let even_h = h - (h % 2u64)
+    if even_h < 2u64 {
+        fail r10n.registry.ValidationError { message: "aspect ratio is too wide: ${aspect}" }
+    }
+    (w.to_u32(), even_h.to_u32())
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else {
+        .None
+    }
+}
+
+priv fn hex_byte(hi_b: u8, lo_b: u8) -> Option<u8> {
+    let .Some(hi) = hex_digit(hi_b) else { return .None }
+    let .Some(lo) = hex_digit(lo_b) else { return .None }
+    .Some(hi * 16u8 + lo)
+}
+
+/// Parses a hex background color (`#rgb`, `#rrggbb`, `#rrggbbaa`, or `white`/`black`) into `(r, g, b)`.
+pub fn parse_background(color: str) -> (u8, u8, u8) fails { r10n.registry.ValidationError } {
+    let t = std.text.ascii_lower_str(color.trim())
+    match t {
+        "white" => return (255u8, 255u8, 255u8),
+        "black" => return (0u8, 0u8, 0u8),
+        _ => {},
+    }
+    let hex = if t.starts_with("#") { t[1..t.len()].clone() } else { t }
+    if hex.len() == 3u64 {
+        let .Some(r) = hex_digit(hex.byte(0)) else {
+            fail r10n.registry.ValidationError { message: "invalid background color: ${color}" }
+        }
+        let .Some(g) = hex_digit(hex.byte(1)) else {
+            fail r10n.registry.ValidationError { message: "invalid background color: ${color}" }
+        }
+        let .Some(b) = hex_digit(hex.byte(2)) else {
+            fail r10n.registry.ValidationError { message: "invalid background color: ${color}" }
+        }
+        return (r * 17u8, g * 17u8, b * 17u8)
+    }
+    if hex.len() == 6u64 || hex.len() == 8u64 {
+        let .Some(r) = hex_byte(hex.byte(0), hex.byte(1)) else {
+            fail r10n.registry.ValidationError { message: "invalid background color: ${color}" }
+        }
+        let .Some(g) = hex_byte(hex.byte(2), hex.byte(3)) else {
+            fail r10n.registry.ValidationError { message: "invalid background color: ${color}" }
+        }
+        let .Some(b) = hex_byte(hex.byte(4), hex.byte(5)) else {
+            fail r10n.registry.ValidationError { message: "invalid background color: ${color}" }
+        }
+        return (r, g, b)
+    }
+    fail r10n.registry.ValidationError { message: "invalid background color: ${color}" }
+}
+
+/// Composites `src` onto a `canvas_w x canvas_h` RGBA image using `contain` or `cover` fit.
+pub fn composite_slide(
+    src: image.Image,
+    canvas_w: u32,
+    canvas_h: u32,
+    fit: str,
+    bg: (u8, u8, u8),
+) -> image.Image fails { VideoError } {
+    if src.w == 0u32 || src.h == 0u32 {
+        fail VideoError { message: "source image has zero dimensions" }
+    }
+    let bg_u32 = (bg.0.to_u32() << 16u32) | (bg.1.to_u32() << 8u32) | bg.2.to_u32()
+    let flat = try {
+        image.flatten_rgba(src, bg_u32)?
+    } catch {
+        _ => fail VideoError { message: "failed to flatten image alpha" },
+    }
+    let cw = canvas_w.to_f64()
+    let ch = canvas_h.to_f64()
+    let sw = flat.w.to_f64()
+    let sh = flat.h.to_f64()
+    let scale = if fit == "cover" {
+        std.f64.max(cw / sw, ch / sh)
+    } else {
+        std.f64.min(cw / sw, ch / sh)
+    }
+    let rw_u = std.f64.round(sw * scale).to_u64()
+    let rh_u = std.f64.round(sh * scale).to_u64()
+    let rw = if rw_u < 1u64 { 1u32 } else { rw_u.to_u32() }
+    let rh = if rh_u < 1u64 { 1u32 } else { rh_u.to_u32() }
+
+    let resized = if rw != flat.w || rh != flat.h {
+        try {
+            image.resize(flat, rw, rh)?
+        } catch {
+            _ => fail VideoError { message: "failed to resize slide image" },
+        }
+    } else {
+        flat
+    }
+
+    let total_px = canvas_w.to_u64() * canvas_h.to_u64()
+    let canvas_px = Vec.with_capacity<u8>(total_px * 4u64)
+    for _i in 0..total_px {
+        canvas_px.push(bg.0)
+        canvas_px.push(bg.1)
+        canvas_px.push(bg.2)
+        canvas_px.push(255u8)
+    }
+
+    let dst_slice = canvas_px.items.slice_mut(0u64, canvas_px.len())
+    let cw_u = canvas_w.to_u64()
+    let ch_u = canvas_h.to_u64()
+    let rw_64 = resized.w.to_u64()
+    let rh_64 = resized.h.to_u64()
+
+    if fit == "cover" {
+        let off_x = if rw_64 > cw_u { (rw_64 - cw_u) / 2u64 } else { 0u64 }
+        let off_y = if rh_64 > ch_u { (rh_64 - ch_u) / 2u64 } else { 0u64 }
+        for y in 0..ch_u {
+            let sy = y + off_y
+            if sy >= rh_64 {
+                continue
+            }
+            for x in 0..cw_u {
+                let sx = x + off_x
+                if sx >= rw_64 {
+                    continue
+                }
+                let si = (sy * rw_64 + sx) * 4u64
+                let di = (y * cw_u + x) * 4u64
+                dst_slice[di] = resized.pixels[si]
+                dst_slice[di + 1u64] = resized.pixels[si + 1u64]
+                dst_slice[di + 2u64] = resized.pixels[si + 2u64]
+                dst_slice[di + 3u64] = 255u8
+            }
+        }
+    } else {
+        let pad_x = if cw_u > rw_64 { (cw_u - rw_64) / 2u64 } else { 0u64 }
+        let pad_y = if ch_u > rh_64 { (ch_u - rh_64) / 2u64 } else { 0u64 }
+        for y in 0..rh_64 {
+            let dy = y + pad_y
+            if dy >= ch_u {
+                continue
+            }
+            for x in 0..rw_64 {
+                let dx = x + pad_x
+                if dx >= cw_u {
+                    continue
+                }
+                let si = (y * rw_64 + x) * 4u64
+                let di = (dy * cw_u + dx) * 4u64
+                dst_slice[di] = resized.pixels[si]
+                dst_slice[di + 1u64] = resized.pixels[si + 1u64]
+                dst_slice[di + 2u64] = resized.pixels[si + 2u64]
+                dst_slice[di + 3u64] = 255u8
+            }
+        }
+    }
+
+    image.Image { w: canvas_w, h: canvas_h, pixels: canvas_px }
+}
+
+priv fn rasterize_pdf_slide(pdf_path: str, page: u64, out_prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { VideoError } {
+    let pdftoppm = match r10n.deps.find_tool("pdftoppm") {
+        .Some(p) => p,
+        .None => fail VideoError { message: "pdftoppm not found; install poppler to render PDF slides" },
+    }
+    let cmd = std.sys.command(pdftoppm)
+    cmd.args = ["-png", "-f", "$page", "-l", "$page", "-singlefile", pdf_path.clone(), out_prefix.clone()]
+    let _out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail VideoError { message: "failed to run pdftoppm on ${pdf_path}" },
+        std.sys.Nonzero { .. } => fail VideoError { message: "pdftoppm failed on ${pdf_path} page ${page}" },
+    }
+    "${out_prefix}.png"
+}
+
+priv fn build_raw_json(
+    output_file: str,
+    slides: u64,
+    width: u32,
+    height: u32,
+    fps: u32,
+    duration: f64,
+    fit: str,
+    background: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"output_file\":")
+    std.json.push_str(mut out, output_file)
+    out.push_str(",\"slides\":")
+    out.push_u64(slides)
+    out.push_str(",\"resolution\":\"${width}x${height}\",\"fps\":")
+    out.push_u64(fps.to_u64())
+    out.push_str(",\"seconds_per_slide\":${fmt_f64_3(duration)},\"fit\":")
+    std.json.push_str(mut out, fit)
+    out.push_str(",\"background\":")
+    std.json.push_str(mut out, background)
+    out.push_byte(125u8)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Discovers assets, composites slides onto the target canvas, and encodes an MP4 via `VideoEncoder`.
+pub fn run(payload: Map<str, r10n.registry.FieldValue>) -> r10n.registry.AutomationResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, VideoEncoder, r10n.events.EventSink } fails { std.sys.IoError, VideoError, r10n.registry.ValidationError } {
+    let input_dir = r10n.registry.get_str(payload, "input_directory", "").trim()
+    if input_dir.is_empty() {
+        fail r10n.registry.ValidationError { message: "input_directory is required" }
+    }
+    if !std.sys.Fs.exists(input_dir)? {
+        fail r10n.registry.ValidationError { message: "input folder not found: ${input_dir}" }
+    }
+    let output_file = r10n.registry.get_str(payload, "output_file", "r10n-output/video/asset-video.mp4").trim()
+    if !std.text.ascii_lower_str(output_file).ends_with(".mp4") {
+        fail r10n.registry.ValidationError { message: "output_file must use the .mp4 extension" }
+    }
+    let order = r10n.registry.get_str(payload, "order", "")
+    let duration = r10n.registry.get_float(payload, "duration", 0.5)
+    if duration <= 0.0 {
+        fail r10n.registry.ValidationError { message: "duration must be greater than 0" }
+    }
+    let fps_i = r10n.registry.get_int(payload, "fps", 30i64)
+    if fps_i < 1i64 || fps_i > 60i64 {
+        fail r10n.registry.ValidationError { message: "fps must be between 1 and 60" }
+    }
+    let fps = fps_i.to_u32()
+    let aspect = r10n.registry.get_str(payload, "aspect", "16:9")
+    let size = r10n.registry.get_str(payload, "size", "")
+    let (width, height) = resolve_canvas(aspect, size)?
+    let fit = std.text.ascii_lower_str(r10n.registry.get_str(payload, "fit", "contain").trim())
+    if fit != "contain" && fit != "cover" {
+        fail r10n.registry.ValidationError { message: "fit must be 'contain' or 'cover'" }
+    }
+    let background = r10n.registry.get_str(payload, "background", "#ffffff")
+    let bg_rgb = parse_background(background)?
+    let fade = r10n.registry.get_float(payload, "fade", 0.0)
+    if fade < 0.0 {
+        fail r10n.registry.ValidationError { message: "fade must be 0 or greater" }
+    }
+    let crf_i = r10n.registry.get_int(payload, "crf", 18i64)
+    if crf_i < 0i64 || crf_i > 51i64 {
+        fail r10n.registry.ValidationError { message: "crf must be between 0 and 51" }
+    }
+    let crf = crf_i.to_u32()
+    let recursive = r10n.registry.get_bool(payload, "recursive", false)
+
+    let assets = discover_assets(input_dir, recursive)?
+    if assets.is_empty() {
+        fail r10n.registry.ValidationError { message: "no images or PDFs found in ${input_dir}" }
+    }
+    let slides = resolve_slides(order, assets)?
+
+    let out_parent = try {
+        std.path.parent_in(std.path.host_flavor(), output_file)?
+    } catch {
+        std.NotFound { .. } => ".",
+    }
+    std.sys.Fs.make_dir_all(out_parent)?
+    let stage_dir = std.path.join(out_parent, ".r10n-video-slides")
+    std.sys.Fs.make_dir_all(stage_dir)?
+
+    let rendered_paths: Vec<str> = []
+    let total = slides.len()
+    for i in 0..total {
+        let slide = slides[i]
+        let idx = i + 1u64
+        let source_path = if slide.is_pdf {
+            let prefix = std.path.join(stage_dir, "pdf-${idx}")
+            rasterize_pdf_slide(slide.path, slide.page, prefix)?
+        } else {
+            slide.path.clone()
+        }
+        let raw_bytes = std.sys.Fs.read(source_path)?
+        let decoded = try {
+            image.decode(raw_bytes.view_of(), image.Caps.default())?
+        } catch {
+            _ => fail VideoError { message: "could not decode slide image: ${slide.name}" },
+        }
+        let composed = composite_slide(decoded, width, height, fit, bg_rgb)?
+        let png_bytes = try {
+            image.png_encode(composed)?
+        } catch {
+            _ => fail VideoError { message: "could not encode slide ${idx} PNG" },
+        }
+        let slide_png = std.path.join(stage_dir, "slide-${idx}.png")
+        std.sys.Fs.write(slide_png, png_bytes)?
+        rendered_paths.push(slide_png)
+
+        if slide.is_pdf {
+            let _rm = try {
+                std.sys.Fs.remove(source_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        r10n.events.EventSink.emit(.Progress {
+            current: idx,
+            total,
+            has_total: true,
+            message: "Prepared slide ${idx}/${total}: ${slide.name}",
+            stage: "slide",
+        })
+    }
+
+    let spec = EncodeSpec {
+        slides: rendered_paths.clone(),
+        output_file: output_file.clone(),
+        width,
+        height,
+        fps,
+        duration,
+        fade,
+        crf,
+    }
+    VideoEncoder.encode(spec)?
+
+    for p in rendered_paths {
+        let _rm = try {
+            std.sys.Fs.remove(p)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+
+    r10n.events.EventSink.emit(.Artifact { path: output_file.clone() })
+    let summary: Vec<(str, str)> = [
+        ("Output", output_file.clone()),
+        ("Slides", "$total"),
+        ("Resolution", "${width}x${height}"),
+        ("FPS", "$fps"),
+        ("Duration", "${fmt_f64_3(duration)}s/slide"),
+    ]
+    let raw_json = build_raw_json(output_file, total, width, height, fps, duration, fit, background)
+    r10n.registry.AutomationResult {
+        success: true,
+        status: "ok",
+        summary,
+        artifacts: [output_file],
+        raw_json,
+    }
+}

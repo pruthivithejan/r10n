@@ -1,0 +1,113 @@
+namespace r10n.automations.video
+
+priv layer EmptyEnv: std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+priv fn make_png(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _i in 0..(w.to_u64() * h.to_u64()) {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255u8)
+    }
+    image.png_encode(image.Image { w, h, pixels })?
+}
+
+test "split_order_spec handles semicolons and PDF page fragments" {
+    let a = split_order_spec("cover.png;brand.pdf:1-3;logo.png")
+    assert a.len() == 3u64
+    assert a[0] == "cover.png"
+    assert a[1] == "brand.pdf:1-3"
+    assert a[2] == "logo.png"
+
+    let b = split_order_spec("brand.pdf:1, 3, 5-7, outro.png")
+    assert b.len() == 2u64
+    assert b[0] == "brand.pdf:1,3,5-7"
+    assert b[1] == "outro.png"
+}
+
+test "parse_page_selection parses ranges, all, and rejects out-of-bounds" {
+    let p = parse_page_selection("1,3-4", 5u64)?
+    assert p == [1u64, 3u64, 4u64]
+    let all = parse_page_selection("all", 3u64)?
+    assert all == [1u64, 2u64, 3u64]
+    let bad = try {
+        let _x = parse_page_selection("1-9", 3u64)?
+        false
+    } catch {
+        r10n.registry.ValidationError { .. } => true,
+    }
+    assert bad
+}
+
+test "resolve_canvas handles presets, aliases, custom even sizes, and odd rounding" {
+    assert resolve_canvas("16:9", "")? == (1920u32, 1080u32)
+    assert resolve_canvas("9:16", "")? == (1080u32, 1920u32)
+    assert resolve_canvas("1:1", "")? == (1080u32, 1080u32)
+    assert resolve_canvas("portrait", "")? == (1080u32, 1350u32)
+    assert resolve_canvas("16:9", "1281x721")? == (1280u32, 720u32)
+}
+
+test "parse_background handles short/full hex and named colors" {
+    assert parse_background("#fff")? == (255u8, 255u8, 255u8)
+    assert parse_background("#0f80c0")? == (15u8, 128u8, 192u8)
+    assert parse_background("#112233ff")? == (17u8, 34u8, 51u8)
+    assert parse_background("black")? == (0u8, 0u8, 0u8)
+}
+
+test "build_ffmpeg_args uses libx264 yuv420p and xfade when fade > 0" {
+    let spec = EncodeSpec {
+        slides: ["/tmp/s1.png", "/tmp/s2.png"],
+        output_file: "/tmp/out.mp4",
+        width: 1280u32,
+        height: 720u32,
+        fps: 30u32,
+        duration: 2.0,
+        fade: 0.5,
+        crf: 18u32,
+    }
+    let args = build_ffmpeg_args(spec)?
+    assert args.contains("libx264")
+    assert args.contains("yuv420p")
+    let has_xfade = false
+    for a in args {
+        if a.contains("xfade=transition=fade") {
+            has_xfade = true
+        }
+    }
+    assert has_xfade
+}
+
+test "run composites slides and invokes VideoEncoder.Mock hermetically" {
+    let p1 = make_png(100u32, 50u32, 255u8, 0u8, 0u8)?
+    let p2 = make_png(50u32, 100u32, 0u8, 255u8, 0u8)?
+    let result = provide {
+        std.sys.MemFs(),
+        EmptyEnv,
+        std.sys.Process.Test,
+        VideoEncoder.Mock,
+        r10n.events.EventSink.Null,
+    } {
+        std.sys.Fs.make_dir_all("/assets")?
+        std.sys.Fs.write("/assets/cover.png", p1)?
+        std.sys.Fs.write("/assets/end.png", p2)?
+        let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        payload.insert("input_directory", .StrVal("/assets"))
+        payload.insert("output_file", .StrVal("/out/clip.mp4"))
+        payload.insert("order", .StrVal("end.png;cover.png"))
+        payload.insert("size", .StrVal("64x64"))
+        payload.insert("fit", .StrVal("contain"))
+        payload.insert("background", .StrVal("#102030"))
+        run(payload)?
+    }
+    assert result.success
+    assert result.artifacts.len() == 1u64
+    assert result.artifacts[0] == "/out/clip.mp4"
+}
