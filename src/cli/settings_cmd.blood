@@ -1,0 +1,542 @@
+namespace r10n.cli
+
+priv fn cfg_out(s: str) needs { std.sys.Stdio } {
+    let _ok = try {
+        std.sys.Stdio.write_out_or_broken_pipe(s)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn cfg_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+/// Edits preferences interactively via `r10n.tui.prompt_setup_document`.
+pub fn run_setup_interactive() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !r10n.tui.is_interactive() {
+        cfg_err("error: interactive setup requires a terminal")
+        return 2u8
+    }
+    let current = try {
+        r10n.settings.load()?
+    } catch {
+        r10n.settings.SettingsError { message } => {
+            cfg_err("error: $message")
+            return 1u8
+        },
+        std.sys.IoError { path: p, .. } => {
+            cfg_err("error: cannot load settings at $p")
+            return 1u8
+        },
+    }
+    let updated = match r10n.tui.prompt_setup_document(current) {
+        .Some(doc) => doc,
+        .None => {
+            cfg_err("Setup cancelled.")
+            return 0u8
+        },
+    }
+    let saved = try {
+        r10n.settings.save(updated)?
+    } catch {
+        r10n.settings.SettingsError { message } => {
+            cfg_err("error: $message")
+            return 1u8
+        },
+        std.sys.IoError { path: p, .. } => {
+            cfg_err("error: cannot save settings to $p")
+            return 1u8
+        },
+    }
+    cfg_out("Saved preferences to ${r10n.events.safe_text(saved)}\n")
+    0u8
+}
+
+/// Exports non-secret settings to a NEW path, refusing to overwrite existing files.
+pub fn export_settings(dest: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let target = dest.trim()
+    if target.is_empty() {
+        cfg_err("usage: r10n config export NEW-PATH")
+        return 2u8
+    }
+    let doc = try {
+        r10n.settings.load()?
+    } catch {
+        r10n.settings.SettingsError { message } => {
+            cfg_err("error: $message")
+            return 1u8
+        },
+        std.sys.IoError { path: p, .. } => {
+            cfg_err("error: cannot read settings at $p")
+            return 1u8
+        },
+    }
+    let encoded = r10n.settings.encode_document(doc)
+    // Open with CreateNew to atomically refuse overwriting an existing file.
+    let fd = try {
+        std.sys.Fs.open(target, .CreateNew)?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind == .Exists {
+                cfg_err("error: refusing to overwrite existing file: $p")
+            } else {
+                cfg_err("error: cannot create export file: $p")
+            }
+            return 1u8
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, encoded)?
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            cfg_err("error: failed to write export file: $p")
+            return 1u8
+        },
+    }
+    cfg_out("Exported non-secret settings to ${r10n.events.safe_text(target)}\n")
+    0u8
+}
+
+priv fn make_abs_relative_to(base_file: str, p: str) -> str {
+    if p.is_empty() || std.path.is_abs(p) {
+        return p.clone()
+    }
+    let dir = std.path.parent(base_file) catch { NotFound { .. } => "." }
+    std.path.join(dir, p)
+}
+
+/// Imports a settings document, PDF profile, or SMTP profile from JSON.
+pub fn import_settings(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, r10n.secrets.SecretStore } {
+    let profile_name = "imported"
+    let source = ""
+    let yes = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--profile" {
+            i += 1
+            if i >= args.len() {
+                cfg_err("usage: r10n config import PATH [--profile NAME] [--yes]")
+                return 2u8
+            }
+            profile_name = args[i].trim()
+        } else if a.starts_with("--profile=") {
+            profile_name = a[10..a.len()].trim()
+        } else if a == "--yes" || a == "-y" {
+            yes = true
+        } else if a.starts_with("-") {
+            cfg_err("error: unknown option: $a")
+            return 2u8
+        } else if source.is_empty() {
+            source = a.clone()
+        } else {
+            cfg_err("usage: r10n config import PATH [--profile NAME] [--yes]")
+            return 2u8
+        }
+        i += 1
+    }
+    if source.is_empty() || profile_name.is_empty() {
+        cfg_err("usage: r10n config import PATH [--profile NAME] [--yes]")
+        return 2u8
+    }
+    let raw = try {
+        std.sys.Fs.read_text(source)?
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            cfg_err("error: cannot read import file: $p")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            cfg_err("error: import file is not valid UTF-8")
+            return 1u8
+        },
+    }
+    let has_pdf = false
+    let has_smtp = false
+    let has_secret = false
+    let secret_value = ""
+    let raw_bytes = std.bytes.of_str(raw)
+    let json_ok = try {
+        let cur = std.json.Cursor.new(raw_bytes)
+        if cur.kind()? != .Object {
+            false
+        } else {
+            while cur.next_field()? is .Some(entry) {
+                let k = entry.key_str()?
+                if k == "template_pdf" { has_pdf = true }
+                if k == "smtp_server" { has_smtp = true }
+                if k == "password" {
+                    has_secret = true
+                    if entry.value.kind()? == .Str {
+                        secret_value = entry.value.as_str()?
+                    }
+                }
+            }
+            true
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !json_ok {
+        cfg_err("error: import must be a valid JSON object")
+        return 1u8
+    }
+
+    let current = try {
+        r10n.settings.load()?
+    } catch {
+        r10n.settings.SettingsError { message } => {
+            cfg_err("error: $message")
+            return 1u8
+        },
+        std.sys.IoError { path: p, .. } => {
+            cfg_err("error: cannot load settings at $p")
+            return 1u8
+        },
+    }
+
+    if has_pdf {
+        let profile = try {
+            r10n.settings.decode_pdf_profile_cursor(std.json.Cursor.new(raw_bytes))?
+        } catch {
+            r10n.settings.SettingsError { message } => {
+                cfg_err("error: $message")
+                return 1u8
+            },
+        }
+        profile.template_pdf = make_abs_relative_to(source, profile.template_pdf)
+        profile.output_directory = make_abs_relative_to(source, profile.output_directory)
+        current.pdf_profiles.insert(profile_name.clone(), profile)
+        current.active_pdf_profile = profile_name.clone()
+        cfg_err("Preview: import PDF profile \"${r10n.events.safe_text(profile_name)}\"")
+    } else if has_smtp {
+        if current.smtp_profiles.contains(profile_name) {
+            cfg_err("error: SMTP profile \"$profile_name\" already exists; import to another profile name")
+            return 1u8
+        }
+        let filtered_ok = try {
+            let cur = std.json.Cursor.new(raw_bytes)
+            let server = ""
+            let port: u64 = 0
+            let email = ""
+            let subject = ""
+            let use_tls = true
+            while cur.next_field()? is .Some(entry) {
+                let k = entry.key_str()?
+                match k {
+                    "smtp_server" => server = entry.value.as_str()?,
+                    "smtp_port" => port = entry.value.as_u64()?,
+                    "email" => email = entry.value.as_str()?,
+                    "subject" => subject = entry.value.as_str()?,
+                    "use_tls" => use_tls = entry.value.as_bool()?,
+                    "password" => (),
+                    _ => (),
+                }
+            }
+            let p = r10n.settings.SmtpProfile { smtp_server: server, smtp_port: port, email, subject, use_tls }
+            current.smtp_profiles.insert(profile_name.clone(), p)
+            current.active_smtp_profile = profile_name.clone()
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if !filtered_ok {
+            cfg_err("error: invalid SMTP profile JSON")
+            return 1u8
+        }
+        cfg_err("Preview: import SMTP profile \"${r10n.events.safe_text(profile_name)}\"")
+    } else {
+        current = try {
+            r10n.settings.decode_document(raw)?
+        } catch {
+            r10n.settings.SettingsError { message } => {
+                cfg_err("error: unsupported settings import: $message")
+                return 1u8
+            },
+        }
+    }
+
+    if !yes {
+        if r10n.tui.is_interactive() {
+            if !r10n.tui.prompt_confirm("Import these settings?", true) {
+                cfg_err("Import cancelled.")
+                return 0u8
+            }
+        } else {
+            cfg_err("error: noninteractive import requires --yes after reviewing settings")
+            return 2u8
+        }
+    }
+
+    if has_smtp && has_secret && !secret_value.is_empty() {
+        try {
+            r10n.secrets.SecretStore.set(profile_name, secret_value)?
+        } catch {
+            r10n.secrets.SecretError { message } => {
+                cfg_err("error: secure credential store: $message")
+                return 1u8
+            },
+        }
+    }
+
+    let saved_path = try {
+        r10n.settings.save(current)?
+    } catch {
+        r10n.settings.SettingsError { message } => {
+            if has_smtp && has_secret && !secret_value.is_empty() {
+                let _ = try { r10n.secrets.SecretStore.delete(profile_name)?; true } catch { r10n.secrets.SecretError { .. } => false }
+            }
+            cfg_err("error: $message")
+            return 1u8
+        },
+        std.sys.IoError { path: p, .. } => {
+            if has_smtp && has_secret && !secret_value.is_empty() {
+                let _ = try { r10n.secrets.SecretStore.delete(profile_name)?; true } catch { r10n.secrets.SecretError { .. } => false }
+            }
+            cfg_err("error: cannot save settings to $p")
+            return 1u8
+        },
+    }
+    cfg_out("Imported reviewed settings to ${r10n.events.safe_text(saved_path)}\n")
+    if has_smtp && !has_secret {
+        cfg_out("Store the SMTP password with `r10n config set-secret ${r10n.events.safe_text(profile_name)}`.\n")
+    }
+    0u8
+}
+
+/// Dispatches `r10n config <action>`.
+pub fn run_config(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, r10n.secrets.SecretStore } {
+    if args.len() == 0 {
+        cfg_err("usage: r10n config <path|edit|add-smtp-profile|edit-smtp-profile|set-secret|delete-secret|import|export>")
+        return 2u8
+    }
+    match args[0] {
+        "path" => {
+            if args.len() != 1 {
+                cfg_err("usage: r10n config path")
+                return 2u8
+            }
+            cfg_out("${r10n.settings.settings_path()}\n")
+            0u8
+        },
+        "edit" => {
+            if args.len() != 1 {
+                cfg_err("usage: r10n config edit")
+                return 2u8
+            }
+            run_setup_interactive()
+        },
+        "export" => {
+            if args.len() != 2 {
+                cfg_err("usage: r10n config export NEW-PATH")
+                return 2u8
+            }
+            export_settings(args[1])
+        },
+        "import" => {
+            let rest: Vec<str> = []
+            for i in 1..args.len() {
+                rest.push(args[i].clone())
+            }
+            import_settings(rest)
+        },
+        "add-smtp-profile" => {
+            if args.len() != 2 || args[1].trim().is_empty() {
+                cfg_err("usage: r10n config add-smtp-profile NAME")
+                return 2u8
+            }
+            if !r10n.tui.is_interactive() {
+                cfg_err("error: interactive SMTP profile creation requires a terminal")
+                return 2u8
+            }
+            let name = args[1].trim()
+            let doc = try {
+                r10n.settings.load()?
+            } catch {
+                r10n.settings.SettingsError { message } => {
+                    cfg_err("error: $message")
+                    return 1u8
+                },
+                std.sys.IoError { path: p, .. } => {
+                    cfg_err("error: cannot load settings at $p")
+                    return 1u8
+                },
+            }
+            if doc.smtp_profiles.contains(name) {
+                cfg_err("error: SMTP profile \"$name\" already exists; use `r10n config edit-smtp-profile $name`")
+                return 1u8
+            }
+            let profile = match r10n.tui.prompt_smtp_profile(name, .None) {
+                .Some(p) => p,
+                .None => {
+                    cfg_err("Cancelled.")
+                    return 0u8
+                },
+            }
+            let secret = match r10n.tui.prompt_secret("SMTP password for $name: ") {
+                .Some(s) => s,
+                .None => {
+                    cfg_err("error: a non-empty password is required")
+                    return 2u8
+                },
+            }
+            try {
+                r10n.secrets.SecretStore.set(name, secret)?
+            } catch {
+                r10n.secrets.SecretError { message } => {
+                    cfg_err("error: secure credential store: $message")
+                    return 1u8
+                },
+            }
+            doc.smtp_profiles.insert(name.clone(), profile)
+            doc.active_smtp_profile = name.clone()
+            let saved = try {
+                r10n.settings.save(doc)?
+            } catch {
+                r10n.settings.SettingsError { message } => {
+                    let _ = try { r10n.secrets.SecretStore.delete(name)?; true } catch { r10n.secrets.SecretError { .. } => false }
+                    cfg_err("error: $message")
+                    return 1u8
+                },
+                std.sys.IoError { path: p, .. } => {
+                    let _ = try { r10n.secrets.SecretStore.delete(name)?; true } catch { r10n.secrets.SecretError { .. } => false }
+                    cfg_err("error: cannot save settings to $p")
+                    return 1u8
+                },
+            }
+            cfg_out("Saved SMTP profile \"${r10n.events.safe_text(name)}\" to ${r10n.events.safe_text(saved)}\n")
+            0u8
+        },
+        "edit-smtp-profile" => {
+            if args.len() != 2 || args[1].trim().is_empty() {
+                cfg_err("usage: r10n config edit-smtp-profile NAME")
+                return 2u8
+            }
+            if !r10n.tui.is_interactive() {
+                cfg_err("error: interactive SMTP profile editing requires a terminal")
+                return 2u8
+            }
+            let name = args[1].trim()
+            let doc = try {
+                r10n.settings.load()?
+            } catch {
+                r10n.settings.SettingsError { message } => {
+                    cfg_err("error: $message")
+                    return 1u8
+                },
+                std.sys.IoError { path: p, .. } => {
+                    cfg_err("error: cannot load settings at $p")
+                    return 1u8
+                },
+            }
+            let existing = match doc.smtp_profiles.lookup(name) {
+                .Some(p) => p,
+                .None => {
+                    cfg_err("error: SMTP profile \"$name\" was not found")
+                    return 1u8
+                },
+            }
+            let updated = match r10n.tui.prompt_smtp_profile(name, .Some(existing)) {
+                .Some(p) => p,
+                .None => {
+                    cfg_err("Cancelled.")
+                    return 0u8
+                },
+            }
+            doc.smtp_profiles.insert(name.clone(), updated)
+            doc.active_smtp_profile = name.clone()
+            let saved = try {
+                r10n.settings.save(doc)?
+            } catch {
+                r10n.settings.SettingsError { message } => {
+                    cfg_err("error: $message")
+                    return 1u8
+                },
+                std.sys.IoError { path: p, .. } => {
+                    cfg_err("error: cannot save settings to $p")
+                    return 1u8
+                },
+            }
+            cfg_out("Updated SMTP profile \"${r10n.events.safe_text(name)}\" in ${r10n.events.safe_text(saved)}\n")
+            cfg_out("Rotate the password with `r10n config set-secret ${r10n.events.safe_text(name)}`.\n")
+            0u8
+        },
+        "set-secret" => {
+            if args.len() != 2 || args[1].trim().is_empty() {
+                cfg_err("usage: r10n config set-secret PROFILE")
+                return 2u8
+            }
+            if !r10n.tui.is_interactive() {
+                cfg_err("error: interactive secret prompt requires a terminal; set ${r10n.secrets.env_var_name(args[1].trim())} instead")
+                return 2u8
+            }
+            let profile = args[1].trim()
+            let doc = try {
+                r10n.settings.load()?
+            } catch {
+                r10n.settings.SettingsError { message } => {
+                    cfg_err("error: $message")
+                    return 1u8
+                },
+                std.sys.IoError { path: p, .. } => {
+                    cfg_err("error: cannot load settings at $p")
+                    return 1u8
+                },
+            }
+            if !doc.smtp_profiles.contains(profile) {
+                cfg_err("error: SMTP profile \"$profile\" was not found")
+                return 1u8
+            }
+            let secret = match r10n.tui.prompt_secret("SMTP password for $profile: ") {
+                .Some(s) => s,
+                .None => {
+                    cfg_err("error: a non-empty password is required")
+                    return 2u8
+                },
+            }
+            try {
+                r10n.secrets.SecretStore.set(profile, secret)?
+            } catch {
+                r10n.secrets.SecretError { message } => {
+                    cfg_err("error: secure credential store: $message")
+                    return 1u8
+                },
+            }
+            cfg_out("Saved secure credential for \"${r10n.events.safe_text(profile)}\".\n")
+            0u8
+        },
+        "delete-secret" => {
+            if args.len() != 2 || args[1].trim().is_empty() {
+                cfg_err("usage: r10n config delete-secret PROFILE")
+                return 2u8
+            }
+            let profile = args[1].trim()
+            if r10n.tui.is_interactive() {
+                if !r10n.tui.prompt_confirm("Delete saved credential for \"$profile\"?", false) {
+                    cfg_err("Kept credential.")
+                    return 0u8
+                }
+            }
+            try {
+                r10n.secrets.SecretStore.delete(profile)?
+            } catch {
+                r10n.secrets.SecretError { message } => {
+                    cfg_err("error: $message")
+                    return 1u8
+                },
+            }
+            cfg_out("Deleted secure credential for \"${r10n.events.safe_text(profile)}\".\n")
+            0u8
+        },
+        other => {
+            cfg_err("error: unknown r10n config action \"$other\"")
+            2u8
+        },
+    }
+}

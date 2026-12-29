@@ -1,0 +1,361 @@
+namespace r10n.cli
+
+/// Error returned for CLI usage / argument parsing failures (exit status 2).
+@derive(std.Eq)
+pub struct CliError {
+    pub message: str,
+    pub code: u8 = 2,
+}
+
+impl std.Show for CliError {
+    fn show(e: CliError, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+/// Typed arguments for `r10n status [--json]`.
+@derive(cli.Command)
+pub struct StatusArgs {
+    @cli.Command(help: "Print status as JSON")
+    pub json: bool,
+}
+
+/// Typed arguments for `r10n list [--json]`.
+@derive(cli.Command)
+pub struct ListArgs {
+    @cli.Command(help: "Print the automation catalog as JSON")
+    pub json: bool,
+}
+
+/// Typed arguments for `r10n run <automation> [--input-json <obj> | --input-file <path>] [--json] [--yes]`.
+@derive(cli.Command)
+pub struct RunArgs {
+    @cli.Command(positional: true, help: "Automation identifier")
+    pub automation: str,
+    @cli.Command(help: "Inline JSON object input")
+    pub input_json: Option<str>,
+    @cli.Command(help: "Path to JSON object input file (or '-' for stdin)")
+    pub input_file: Option<str>,
+    @cli.Command(help: "Stream protocol v2 JSON Lines")
+    pub json: bool,
+    @cli.Command(short: "y", help: "Skip interactive confirmation")
+    pub yes: bool,
+}
+
+/// Typed arguments for `r10n configure`.
+@derive(cli.Command)
+pub struct ConfigureArgs {
+    @cli.Command(short: "t", help: "Template PDF path")
+    pub template: Option<str>,
+    @cli.Command(short: "r", help: "Recipients CSV/XLSX/TXT path")
+    pub recipients: Option<str>,
+    @cli.Command(help: "PDF profile name", default: "default")
+    pub name: str,
+    @cli.Command(help: "Output directory for generated PDFs")
+    pub output_directory: Option<str>,
+}
+
+/// Global prefix overrides extracted before routing subcommands.
+pub struct GlobalFlags {
+    pub accessible: bool,
+    pub reduced_motion: bool,
+    pub rest: Vec<str>,
+}
+
+/// Parsed flags for a direct task invocation (`r10n <task> [flags]`).
+pub struct TaskFlags {
+    pub values: Map<str, str>,
+    pub yes: bool,
+    pub json: bool,
+    pub help: bool,
+}
+
+/// One flag alias mapping from a CLI spelling to a registry field name.
+pub struct FlagAlias {
+    pub name: str,
+    pub field: str,
+    pub is_bool: bool,
+}
+
+/// Extracts leading `--accessible` and `--no-motion` global flags.
+pub fn extract_global_flags(args: Vec<str>) -> GlobalFlags {
+    let accessible = false
+    let reduced_motion = false
+    let idx: u64 = 0
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--accessible" {
+            accessible = true
+            idx += 1
+        } else if a == "--no-motion" {
+            reduced_motion = true
+            idx += 1
+        } else {
+            break
+        }
+    }
+    let rest: Vec<str> = []
+    for i in idx..args.len() {
+        rest.push(args[i].clone())
+    }
+    GlobalFlags { accessible, reduced_motion, rest }
+}
+
+/// Returns true if `task_id` is one of the 7 tasks with native flag aliases.
+pub fn is_known_task(task_id: str) -> bool {
+    match task_id {
+        "images" | "website-images" | "video" | "sinhala-font" | "fill-pdfs" | "email" | "contacts" => true,
+        _ => false,
+    }
+}
+
+/// Returns the declarative flag aliases for `task_id`, matching old/internal/cli/options.go.
+pub fn task_flag_aliases(task_id: str) -> Vec<FlagAlias> {
+    match task_id {
+        "contacts" => [
+            FlagAlias { name: "input", field: "input_file", is_bool: false },
+            FlagAlias { name: "i", field: "input_file", is_bool: false },
+            FlagAlias { name: "output", field: "output_file", is_bool: false },
+            FlagAlias { name: "o", field: "output_file", is_bool: false },
+            FlagAlias { name: "prefix", field: "prefix", is_bool: false },
+            FlagAlias { name: "p", field: "prefix", is_bool: false },
+        ],
+        "fill-pdfs" => [
+            FlagAlias { name: "config", field: "config_profile", is_bool: false },
+            FlagAlias { name: "c", field: "config_profile", is_bool: false },
+            FlagAlias { name: "recipients", field: "recipients_file", is_bool: false },
+            FlagAlias { name: "r", field: "recipients_file", is_bool: false },
+        ],
+        "images" => [
+            FlagAlias { name: "input", field: "input_directory", is_bool: false },
+            FlagAlias { name: "i", field: "input_directory", is_bool: false },
+            FlagAlias { name: "output", field: "output_directory", is_bool: false },
+            FlagAlias { name: "o", field: "output_directory", is_bool: false },
+            FlagAlias { name: "quality", field: "quality", is_bool: false },
+            FlagAlias { name: "q", field: "quality", is_bool: false },
+            FlagAlias { name: "max-size", field: "max_size_mb", is_bool: false },
+            FlagAlias { name: "s", field: "max_size_mb", is_bool: false },
+            FlagAlias { name: "prefix", field: "prefix", is_bool: false },
+            FlagAlias { name: "p", field: "prefix", is_bool: false },
+            FlagAlias { name: "preserve-names", field: "preserve_filenames", is_bool: true },
+        ],
+        "website-images" => [
+            FlagAlias { name: "url", field: "url", is_bool: false },
+            FlagAlias { name: "u", field: "url", is_bool: false },
+            FlagAlias { name: "output", field: "output_directory", is_bool: false },
+            FlagAlias { name: "o", field: "output_directory", is_bool: false },
+            FlagAlias { name: "format", field: "output_format", is_bool: false },
+            FlagAlias { name: "f", field: "output_format", is_bool: false },
+            FlagAlias { name: "quality", field: "quality", is_bool: false },
+            FlagAlias { name: "q", field: "quality", is_bool: false },
+            FlagAlias { name: "timeout", field: "timeout", is_bool: false },
+            FlagAlias { name: "max-pages", field: "max_pages", is_bool: false },
+        ],
+        "video" => [
+            FlagAlias { name: "input", field: "input_directory", is_bool: false },
+            FlagAlias { name: "i", field: "input_directory", is_bool: false },
+            FlagAlias { name: "output", field: "output_file", is_bool: false },
+            FlagAlias { name: "o", field: "output_file", is_bool: false },
+            FlagAlias { name: "order", field: "order", is_bool: false },
+            FlagAlias { name: "duration", field: "duration", is_bool: false },
+            FlagAlias { name: "d", field: "duration", is_bool: false },
+            FlagAlias { name: "fps", field: "fps", is_bool: false },
+            FlagAlias { name: "aspect", field: "aspect", is_bool: false },
+            FlagAlias { name: "size", field: "size", is_bool: false },
+            FlagAlias { name: "fit", field: "fit", is_bool: false },
+            FlagAlias { name: "background", field: "background", is_bool: false },
+            FlagAlias { name: "b", field: "background", is_bool: false },
+            FlagAlias { name: "fade", field: "fade", is_bool: false },
+            FlagAlias { name: "crf", field: "crf", is_bool: false },
+            FlagAlias { name: "recursive", field: "recursive", is_bool: true },
+            FlagAlias { name: "r", field: "recursive", is_bool: true },
+        ],
+        "sinhala-font" => [
+            FlagAlias { name: "input", field: "input_file", is_bool: false },
+            FlagAlias { name: "i", field: "input_file", is_bool: false },
+            FlagAlias { name: "mapping", field: "mapping_file", is_bool: false },
+            FlagAlias { name: "features", field: "features_file", is_bool: false },
+            FlagAlias { name: "output", field: "output_directory", is_bool: false },
+            FlagAlias { name: "o", field: "output_directory", is_bool: false },
+        ],
+        "email" => [
+            FlagAlias { name: "smtp-profile", field: "smtp_profile", is_bool: false },
+            FlagAlias { name: "recipients", field: "recipients_file", is_bool: false },
+            FlagAlias { name: "r", field: "recipients_file", is_bool: false },
+            FlagAlias { name: "body", field: "body_file", is_bool: false },
+            FlagAlias { name: "b", field: "body_file", is_bool: false },
+            FlagAlias { name: "attachments-dir", field: "attachments_directory", is_bool: false },
+            FlagAlias { name: "d", field: "attachments_directory", is_bool: false },
+        ],
+        _ => [],
+    }
+}
+
+priv fn find_alias(aliases: Vec<FlagAlias>, name: str) -> Option<FlagAlias> {
+    for a in aliases {
+        if a.name == name {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_bool_flag(raw_arg: str, val: str) -> bool fails { CliError } {
+    let lower = std.text.ascii_lower_str(val.trim())
+    match lower {
+        "true" | "1" | "t" => true,
+        "false" | "0" | "f" => false,
+        _ => fail CliError { message: "${raw_arg} requires true or false" },
+    }
+}
+
+priv fn strip_leading_dashes(arg: str) -> str {
+    let i: u64 = 0
+    while i < arg.len() && arg.byte(i) == 45u8 {
+        i += 1
+    }
+    arg[i..arg.len()].clone()
+}
+
+priv fn split_once_eq(s: str) -> (str, str, bool) {
+    try {
+        let pos = s.find("=")?
+        (s[0..pos].clone(), s[(pos + 1)..s.len()].clone(), true)
+    } catch {
+        NotFound { .. } => (s.clone(), "", false),
+    }
+}
+
+/// Parses CLI flags for `task_id` into a `TaskFlags` struct.
+pub fn parse_task_flags(task_id: str, args: Vec<str>) -> TaskFlags fails { CliError } {
+    let values: Map<str, str> = Map.new()
+    let yes = false
+    let json = false
+    let aliases = task_flag_aliases(task_id)
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            return TaskFlags { values, yes, json, help: true }
+        }
+        if !arg.starts_with("-") || arg == "-" || arg == "--" {
+            fail CliError { message: "unexpected argument: ${arg}" }
+        }
+        if arg.starts_with("---") {
+            fail CliError { message: "unknown option: ${arg}" }
+        }
+        let body = strip_leading_dashes(arg)
+        let (name, value, has_value) = split_once_eq(body)
+        if name == "yes" || name == "y" || name == "json" {
+            let b = if has_value { parse_bool_flag(arg, value)? } else { true }
+            if name == "json" {
+                json = b
+            } else {
+                yes = b
+            }
+            i += 1
+            continue
+        }
+        let alias = match find_alias(aliases, name) {
+            .Some(a) => a,
+            .None => fail CliError { message: "unknown option: ${arg}" },
+        }
+        let final_val = if alias.is_bool {
+            let b = if has_value { parse_bool_flag(arg, value)? } else { true }
+            if b { "true" } else { "false" }
+        } else if has_value {
+            value
+        } else {
+            i += 1
+            if i >= args.len() || args[i].starts_with("--") {
+                fail CliError { message: "${arg} requires a value" }
+            }
+            args[i].clone()
+        }
+        if task_id == "website-images" && alias.field == "output_format" && final_val == "jpeg" {
+            final_val = "jpg"
+        }
+        if values.lookup(alias.field) is .Some(prev) {
+            if prev != final_val {
+                fail CliError { message: "conflicting options for ${alias.field}" }
+            }
+        }
+        values.insert(alias.field.clone(), final_val)
+        i += 1
+    }
+    TaskFlags { values, yes, json, help: false }
+}
+
+/// Converts parsed string flag values into a typed `FieldValue` map for `task_id`.
+pub fn task_flags_to_payload(
+    task_id: str,
+    flags: TaskFlags,
+) -> Map<str, r10n.registry.FieldValue> fails { CliError } {
+    let meta = match r10n.registry.find_automation(task_id) {
+        .Some(m) => m,
+        .None => fail CliError { message: "unknown automation: ${task_id}" },
+    }
+    let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+    flags.values.for_each { field_name, raw_text =>
+        let spec = match r10n.registry.find_field(meta, field_name) {
+            .Some(s) => s,
+            .None => fail CliError { message: "automation does not support input ${field_name}" },
+        }
+        let text = if task_id == "website-images" && field_name == "output_format" && raw_text == "jpeg" {
+            "jpg"
+        } else {
+            raw_text
+        }
+        let val = try {
+            r10n.registry.parse_field_value(spec, text)?
+        } catch {
+            r10n.registry.ValidationError { message } => fail CliError { message },
+        }
+        payload.insert(field_name.clone(), val)
+    }
+    payload
+}
+
+/// Top-level help text for `r10n --help`.
+pub fn help_text() -> str {
+    let out = ""
+    out.push("r10n — routine automation\n")
+    out.push("Usage:\n")
+    out.push("  r10n | tui                 Open the native automation picker\n")
+    out.push("  r10n <automation>          Open a native input form\n")
+    out.push("  r10n <automation> [flags]  Run using command flags\n")
+    out.push("  r10n list [--json]         List the automation registry\n")
+    out.push("  r10n run <automation> [--input-json <object> | --input-file <path>]\n")
+    out.push("  r10n configure --template PATH [--recipients PATH] [--name PROFILE]\n")
+    out.push("  r10n setup                 Edit per-user terminal preferences\n")
+    out.push("  r10n config <action>       Inspect profiles and system settings\n")
+    out.push("  r10n status [--json]       Report system settings and runtime status\n")
+    out.push("  r10n --version             Print version\n")
+    out.push("Global flags: --accessible, --no-motion\n")
+    out.push("Execution: --yes/-y skips confirmation; --json streams JSON Lines.\n")
+    out.push("Tasks: images, website-images, video, sinhala-font, fill-pdfs, email, contacts.\n")
+    out.push("       Use <command> --help for supported flags.\n")
+    out
+}
+
+/// Per-task flag usage text for `r10n <task> --help`.
+pub fn task_help_text(task_id: str) -> str {
+    let out = "Usage: r10n ${task_id} [flags]\nBare command opens the native form.\n"
+    let aliases = task_flag_aliases(task_id)
+    let names: Vec<str> = []
+    for a in aliases {
+        names.push(a.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let prefix = if name.len() == 1 { "-" } else { "--" }
+        let suffix = match find_alias(aliases, name) {
+            .Some(a) if a.is_bool => "[=true|false]",
+            _ => " VALUE",
+        }
+        out.push("  ${prefix}${name}${suffix}\n")
+    }
+    out.push("  --yes, -y       Skip confirmation\n")
+    out.push("  --json          Stream protocol v2 JSON Lines\n")
+    out
+}

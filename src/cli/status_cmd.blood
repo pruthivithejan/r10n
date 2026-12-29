@@ -1,0 +1,74 @@
+namespace r10n.cli
+
+priv fn write_out_quiet(s: str) needs { std.sys.Stdio } {
+    let _ok = try {
+        std.sys.Stdio.write_out_or_broken_pipe(s)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Formats `r10n status` JSON matching `old/internal/cli/status.go`.
+pub fn status_json(path: str, saved: bool, doc: r10n.settings.Document) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"settings_path\":")
+    std.json.push_str(mut out, path)
+    out.push_str(",\"settings_saved\":")
+    out.push_str(if saved { "true" } else { "false" })
+    out.push_str(",\"output_directory\":")
+    std.json.push_str(mut out, doc.output_directory)
+    out.push_str(",\"accessible\":")
+    out.push_str(if doc.accessible { "true" } else { "false" })
+    out.push_str(",\"reduced_motion\":")
+    out.push_str(if doc.reduced_motion { "true" } else { "false" })
+    out.push_str(",\"smtp_profile_count\":")
+    out.push_u64(doc.smtp_profiles.len())
+    out.push_str(",\"pdf_profile_count\":")
+    out.push_u64(doc.pdf_profiles.len())
+    out.push_str(",\"secure_secret_values\":false}\n")
+    out.to_str() catch { std.Malformed { .. } => "{}\n" }
+}
+
+/// Formats `r10n status` human-readable output.
+pub fn status_text(path: str, saved: bool, doc: r10n.settings.Document) -> str {
+    let state = if saved { "saved" } else { "using built-in defaults" }
+    let out = ""
+    out.push("Settings: ${r10n.events.safe_text(path)} ($state)\n")
+    out.push("Theme: ${r10n.events.safe_text(doc.theme)}\n")
+    out.push("Accessible prompts: ${doc.accessible}\n")
+    out.push("Reduced motion: ${doc.reduced_motion}\n")
+    out.push("SMTP profiles: ${doc.smtp_profiles.len()}\n")
+    out.push("PDF profiles: ${doc.pdf_profiles.len()}\n")
+    if !doc.output_directory.is_empty() {
+        out.push("Default output directory: ${r10n.events.safe_text(doc.output_directory)}\n")
+    }
+    out
+}
+
+/// Executes `r10n status [--json]`.
+pub fn run_status(as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let path = r10n.settings.settings_path()
+    let doc = try {
+        r10n.settings.load()?
+    } catch {
+        r10n.settings.SettingsError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 1u8
+        },
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("error: cannot read settings at $p")
+            return 1u8
+        },
+    }
+    let saved = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if as_json {
+        write_out_quiet(status_json(path, saved, doc))
+    } else {
+        write_out_quiet(status_text(path, saved, doc))
+    }
+    0u8
+}

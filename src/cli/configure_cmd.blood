@@ -1,0 +1,192 @@
+namespace r10n.cli
+
+/// Parsed options for `r10n configure`.
+pub struct ConfigureOptions {
+    pub template: str,
+    pub recipients: str,
+    pub name: str,
+    pub output_directory: str,
+    pub help: bool,
+}
+
+/// Parses flags for `r10n configure`.
+pub fn parse_configure_args(args: Vec<str>) -> ConfigureOptions fails { CliError } {
+    let opts = ConfigureOptions {
+        template: "",
+        recipients: "",
+        name: "default",
+        output_directory: "",
+        help: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" || arg == "-h" {
+            opts.help = true
+            return opts
+        }
+        if arg == "--template" || arg == "-t" {
+            i += 1
+            if i >= args.len() { fail CliError { message: "$arg requires a path" } }
+            opts.template = args[i].clone()
+        } else if arg.starts_with("--template=") {
+            opts.template = arg[11..arg.len()].clone()
+        } else if arg == "--recipients" || arg == "-r" {
+            i += 1
+            if i >= args.len() { fail CliError { message: "$arg requires a path" } }
+            opts.recipients = args[i].clone()
+        } else if arg.starts_with("--recipients=") {
+            opts.recipients = arg[13..arg.len()].clone()
+        } else if arg == "--name" {
+            i += 1
+            if i >= args.len() { fail CliError { message: "--name requires a profile name" } }
+            opts.name = args[i].trim()
+        } else if arg.starts_with("--name=") {
+            opts.name = arg[7..arg.len()].trim()
+        } else if arg == "--output-directory" || arg == "--output-dir" {
+            i += 1
+            if i >= args.len() { fail CliError { message: "$arg requires a directory path" } }
+            opts.output_directory = args[i].clone()
+        } else if arg.starts_with("--output-directory=") {
+            opts.output_directory = arg[19..arg.len()].clone()
+        } else if arg.starts_with("--output-dir=") {
+            opts.output_directory = arg[13..arg.len()].clone()
+        } else {
+            fail CliError { message: "unknown option: $arg" }
+        }
+        i += 1
+    }
+    opts
+}
+
+/// Help text for `r10n configure`.
+pub fn configure_help_text() -> str {
+    "Usage: r10n configure [--template/-t PATH] [--recipients/-r PATH] [--name PROFILE] [--output-directory/--output-dir PATH]\n"
+}
+
+/// Entry point for `r10n configure`: inspects template PDF, collects fields via TUI wizard,
+/// prints ASCII layout preview, confirms, and saves profile to settings.
+pub fn run_configure(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let opts = try {
+        parse_configure_args(args)?
+    } catch {
+        CliError { message, code } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return code
+        },
+    }
+    if opts.help {
+        let _ = try { std.sys.Stdio.write_out_or_broken_pipe(configure_help_text())? } catch { std.sys.IoError { .. } => false }
+        return 0u8
+    }
+    if !r10n.tui.is_interactive() {
+        std.sys.Stdio.eprintln("error: interactive PDF template configuration requires a terminal")
+        return 2u8
+    }
+    let template = opts.template.trim()
+    let recipients = opts.recipients.trim()
+    let profile_name = if opts.name.trim().is_empty() { "default" } else { opts.name.trim() }
+    if template.is_empty() {
+        let reader = r10n.tui.LineReader.new()
+        template = (r10n.tui.prompt_line_with(mut reader, "Template PDF path: ") ?? "").trim()
+        if recipients.is_empty() {
+            recipients = (r10n.tui.prompt_line_with(mut reader, "Recipients CSV/XLSX/TXT (optional): ") ?? "").trim()
+        }
+        let entered_name = (r10n.tui.prompt_line_with(mut reader, "Profile name [$profile_name]: ") ?? "").trim()
+        if !entered_name.is_empty() {
+            profile_name = entered_name
+        }
+    }
+    if template.is_empty() {
+        std.sys.Stdio.eprintln("usage: r10n configure --template PATH [--recipients PATH] [--name PROFILE] [--output-directory PATH]")
+        return 2u8
+    }
+    let inspection = try {
+        r10n.automations.fill_pdfs.inspect_pdf(template, recipients)?
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("error: cannot read file: $p")
+            return 1u8
+        },
+        r10n.automations.fill_pdfs.PdfError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("Template: ${r10n.events.safe_text(inspection.template_pdf)} (${inspection.page_width}x${inspection.page_height} pt)")
+    if !inspection.fields.is_empty() {
+        std.sys.Stdio.eprintln("Detected fields: ${std.text.join(inspection.fields, ", ")}")
+    }
+    let doc = try {
+        r10n.settings.load()?
+    } catch {
+        r10n.settings.SettingsError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 1u8
+        },
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("error: cannot load settings at $p")
+            return 1u8
+        },
+    }
+    if doc.pdf_profiles.contains(profile_name) {
+        if !r10n.tui.prompt_confirm("Profile \"$profile_name\" already exists. Replace it?", false) {
+            std.sys.Stdio.eprintln("Cancelled.")
+            return 0u8
+        }
+    }
+    let reader = r10n.tui.LineReader.new()
+    let font_in = (r10n.tui.prompt_line_with(mut reader, "Font family (Helvetica/Times/Courier/Futura) [Helvetica]: ") ?? "").trim()
+    let font_family = if font_in.is_empty() { "Helvetica" } else { font_in }
+    let fields = match r10n.tui.prompt_pdf_wizard_fields() {
+        .Some(f) => f,
+        .None => {
+            std.sys.Stdio.eprintln("error: at least one PDF field is required")
+            return 2u8
+        },
+    }
+    let default_out = if !opts.output_directory.trim().is_empty() {
+        opts.output_directory.trim()
+    } else if !doc.output_directory.trim().is_empty() {
+        std.path.join(doc.output_directory.trim(), "fill-pdfs")
+    } else {
+        "r10n-output/fill-pdfs"
+    }
+    let profile = r10n.settings.PdfProfile {
+        template_pdf: inspection.template_pdf.clone(),
+        output_directory: default_out,
+        font_family,
+        fields,
+    }
+    let preview = r10n.automations.fill_pdfs.preview_pdf_ascii(
+        inspection.page_width,
+        inspection.page_height,
+        profile,
+        inspection.sample,
+    )
+    std.sys.Stdio.eprintln(preview)
+    if !r10n.tui.prompt_confirm("Save PDF profile \"$profile_name\"?", true) {
+        std.sys.Stdio.eprintln("Cancelled.")
+        return 0u8
+    }
+    doc.pdf_profiles.insert(profile_name.clone(), profile)
+    doc.active_pdf_profile = profile_name.clone()
+    let saved = try {
+        r10n.settings.save(doc)?
+    } catch {
+        r10n.settings.SettingsError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 1u8
+        },
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("error: cannot save settings to $p")
+            return 1u8
+        },
+    }
+    let _ = try {
+        std.sys.Stdio.write_out_or_broken_pipe("Saved PDF profile \"${r10n.events.safe_text(profile_name)}\" to ${r10n.events.safe_text(saved)}\n")?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    0u8
+}
