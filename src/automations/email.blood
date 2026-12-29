@@ -1,0 +1,1325 @@
+namespace r10n.automations.email
+
+/// Error returned when an SMTP session or configuration fails.
+@derive(std.Eq)
+pub struct SmtpError {
+    pub message: str,
+}
+
+impl std.Show for SmtpError {
+    fn show(e: SmtpError, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+/// Prepared email message with optional single attachment.
+pub struct MimeMessage {
+    pub from_addr: str,
+    pub to_addr: str,
+    pub subject: str,
+    pub body: str,
+    pub attachment_name: str,
+    pub attachment_bytes: Vec<u8>,
+}
+
+struct Recipient {
+    name: str,
+    email: str,
+}
+
+const SMTP_TIMEOUT_SEC: i64 = 30
+const SMTP_TIMEOUT_NS: u64 = 30_000_000_000
+const SMTP_MAX_RETRIES: u64 = 3
+const SMTP_BASE_BACKOFF_NS: i64 = 2_000_000_000
+const MIME_LINE_LEN: u64 = 76
+const MAX_REPLY_LINE_BYTES: u64 = 8192
+
+/// Normalizes a recipient name for fuzzy certificate filename matching.
+/// Removes ASCII punctuation, trims surrounding whitespace, collapses internal
+/// whitespace runs to single underscores, and lowercases ASCII letters.
+pub fn normalize_name_for_matching(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let pending_space = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_space(b) {
+            if out.len() > 0 {
+                pending_space = true
+            }
+        } else if std.text.is_ascii_alnum(b) || b == 95u8 || b >= 128u8 {
+            if pending_space {
+                out.push_byte(95u8)
+                pending_space = false
+            }
+            out.push_byte(std.text.ascii_lower(b))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Finds a matching certificate file path for `name` inside `cert_files`
+/// (mapping certificate filename stem -> full path).
+pub fn find_matching_certificate(name: str, cert_files: Map<str, str>) -> Option<str> {
+    let normalized = normalize_name_for_matching(name)
+    if normalized.is_empty() {
+        return .None
+    }
+
+    let keys = cert_files.keys_view()
+    for i in 0..keys.len() {
+        let cert_name = keys[i]
+        if std.text.ascii_lower_str(cert_name).contains(normalized) {
+            return cert_files.lookup(cert_name)
+        }
+    }
+
+    let parts = normalized.split("_")
+    let half = parts.len() / 2
+    let threshold: u64 = if half > 1 { half } else { 1 }
+    for i in 0..keys.len() {
+        let cert_name = keys[i]
+        let cert_lower = std.text.ascii_lower_str(cert_name)
+        let matches: u64 = 0
+        for p in parts {
+            if p.len() > 2 && cert_lower.contains(p) {
+                matches += 1
+            }
+        }
+        if matches >= threshold {
+            return cert_files.lookup(cert_name)
+        }
+    }
+
+    .None
+}
+
+/// Strips CR, LF, and NUL bytes to prevent RFC 5322 header injection.
+priv fn sanitize_header(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 13u8 && b != 10u8 && b != 0u8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Sanitizes an envelope address by removing CR, LF, NUL, and angle brackets.
+priv fn sanitize_addr(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != 13u8 && b != 10u8 && b != 0u8 && b != 60u8 && b != 62u8 {
+            out.push_byte(b)
+        }
+    }
+    let cleaned = out.to_str() catch { std.Malformed { .. } => "" }
+    cleaned.trim()
+}
+
+/// Sanitizes an attachment filename for MIME Content-Type / Content-Disposition headers.
+priv fn sanitize_filename(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            continue
+        }
+        if b == 34u8 || b == 92u8 {
+            out.push_byte(95u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let raw = out.to_str() catch { std.Malformed { .. } => "" }
+    let cleaned = raw.trim()
+    if cleaned.is_empty() {
+        "attachment.bin"
+    } else {
+        cleaned
+    }
+}
+
+/// Normalizes line endings in a plain-text body to CRLF (`\r\n`).
+priv fn push_body_crlf(mut out: std.bytes.Bytes, body: str) {
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        let b = body.byte(i)
+        if b == 13u8 {
+            out.push_str("\r\n")
+            if i + 1 < n && body.byte(i + 1) == 10u8 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if b == 10u8 {
+            out.push_str("\r\n")
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+}
+
+/// Appends base64-encoded bytes wrapped at 76 characters per CRLF-terminated line.
+priv fn push_base64_wrapped(mut out: std.bytes.Bytes, data: [u8]) {
+    if data.len() == 0 {
+        return
+    }
+    let encoded = std.enc.base64_str(data, .Standard)
+    let n = encoded.len()
+    let offset: u64 = 0
+    while offset < n {
+        let end = if offset + MIME_LINE_LEN < n { offset + MIME_LINE_LEN } else { n }
+        out.push_str(encoded[offset..end].clone())
+        out.push_str("\r\n")
+        offset = end
+    }
+}
+
+priv fn attachment_content_type(filename: str) -> str {
+    let lower = std.text.ascii_lower_str(filename)
+    if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+priv fn pick_boundary(body: str, attachment_name: str) -> str {
+    let candidate = "----=_r10n_boundary_7f3a9c2e1b4d"
+    while body.contains(candidate) || attachment_name.contains(candidate) {
+        candidate.push("_x")
+    }
+    candidate
+}
+
+/// Builds an RFC 5322 `multipart/mixed` message with CRLF line endings,
+/// a `text/plain; charset=utf-8` part, and an optional base64 attachment wrapped
+/// at 76 characters. CR/LF bytes are stripped from header values.
+pub fn build_mime_message(msg: MimeMessage) -> str {
+    let from_h = sanitize_header(msg.from_addr)
+    let to_h = sanitize_header(msg.to_addr)
+    let subj_h = sanitize_header(msg.subject)
+    let has_attachment = !msg.attachment_name.is_empty() || msg.attachment_bytes.len() > 0
+    let fname = if has_attachment { sanitize_filename(msg.attachment_name) } else { "" }
+    let boundary = pick_boundary(msg.body, fname)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("From: ")
+    out.push_str(from_h)
+    out.push_str("\r\nTo: ")
+    out.push_str(to_h)
+    out.push_str("\r\nSubject: ")
+    out.push_str(subj_h)
+    out.push_str("\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"")
+    out.push_str(boundary)
+    out.push_str("\"\r\n\r\n--")
+    out.push_str(boundary)
+    out.push_str("\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n")
+    push_body_crlf(mut out, msg.body)
+    out.push_str("\r\n")
+
+    if has_attachment {
+        let ctype = attachment_content_type(fname)
+        out.push_str("--")
+        out.push_str(boundary)
+        out.push_str("\r\nContent-Type: ")
+        out.push_str(ctype)
+        out.push_str("; name=\"")
+        out.push_str(fname)
+        out.push_str("\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"")
+        out.push_str(fname)
+        out.push_str("\"\r\n\r\n")
+        push_base64_wrapped(mut out, msg.attachment_bytes.view_of())
+    }
+
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("--\r\n")
+
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Applies RFC 5321 §4.5.2 dot-stuffing and appends the DATA terminator (`\r\n.\r\n`).
+priv fn dot_stuff_for_data(mime: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(mime.len() + 16)
+    let at_line_start = true
+    for i in 0..mime.len() {
+        let b = mime.byte(i)
+        if at_line_start && b == 46u8 {
+            out.push_byte(46u8)
+        }
+        out.push_byte(b)
+        at_line_start = b == 10u8
+    }
+    if !mime.ends_with("\r\n") {
+        out.push_str("\r\n")
+    }
+    out.push_str(".\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Pluggable SMTP transport service.
+pub service SmtpTransport {
+    fn send(profile: r10n.settings.SmtpProfile, password: str, msg: MimeMessage) fails { SmtpError }
+}
+
+/// No-op mock transport for hermetic tests.
+pub layer SmtpTransport.Mock: SmtpTransport {
+    fn send(_profile: r10n.settings.SmtpProfile, _password: str, _msg: MimeMessage) fails { SmtpError } {}
+}
+
+priv fn redact_smtp_err(msg: str) -> SmtpError {
+    SmtpError { message: r10n.events.redact_email_text(msg) }
+}
+
+priv fn dns_err_msg(err: std.sys.DnsError) -> str {
+    match err {
+        .InvalidHost { host } => "invalid SMTP host \"${host}\"",
+        .NotFound { host } => "SMTP host not found: \"${host}\"",
+        .TemporaryFailure { host } => "temporary DNS failure for SMTP host \"${host}\"",
+        .ServerFailure { host } => "DNS server failure for SMTP host \"${host}\"",
+        .OutOfMemory { .. } => "out of memory resolving SMTP host",
+        .Platform { host, code } => "DNS failure (${code}) resolving SMTP host \"${host}\"",
+    }
+}
+
+priv fn tls_err_msg(err: tls.Error) -> str {
+    match err {
+        .Cert { .. } => "TLS certificate verification failed",
+        .Alert { code, .. } => "TLS fatal alert ${code}",
+        .Protocol { .. } => "TLS protocol error",
+        .Truncated { .. } => "TLS connection closed unexpectedly",
+        .Io { .. } => "TLS I/O error",
+    }
+}
+
+priv fn resolve_smtp_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { SmtpError } {
+    if host.trim().is_empty() {
+        fail SmtpError { message: "SMTP server hostname is required" }
+    }
+    let ip_opt: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if ip_opt is .Some(ip) {
+        return [std.sys.SocketAddr.from_ip(ip, port)]
+    }
+    let resolved = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        err => fail redact_smtp_err(dns_err_msg(err)),
+    }
+    let addrs = try {
+        std.sys.SocketAddr.from_dns(resolved, port)?
+    } catch {
+        std.Malformed { .. } => fail SmtpError { message: "DNS returned malformed address for SMTP host" },
+    }
+    if addrs.len() == 0 {
+        fail SmtpError { message: "no addresses resolved for SMTP host" }
+    }
+    addrs
+}
+
+priv fn connect_tcp(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { SmtpError } {
+    let addrs = resolve_smtp_addrs(host, port)?
+    let timeout = std.os.Timespec { sec: SMTP_TIMEOUT_SEC, nsec: 0 }
+    let last_err = "failed to connect to SMTP server"
+    for i in 0..addrs.len() {
+        let addr = addrs[i]
+        let fd_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.connect(addr, .Some(timeout))?)
+        } catch {
+            io_err => {
+                last_err = "SMTP TCP connect failed: ${io_err}"
+                .None
+            },
+        }
+        match fd_opt {
+            .Some(fd) => return fd,
+            .None => (),
+        }
+    }
+    fail redact_smtp_err(last_err)
+}
+
+priv fn wait_fd(fd: std.os.BorrowedFd, want_write: bool, deadline_ns: u64) needs { std.sys.Poll, std.sys.Clock } fails { SmtpError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail SmtpError { message: "SMTP operation timed out" }
+    }
+    let remaining = deadline_ns - now
+    let interest = std.sys.Interest.of(.Readable)
+    if want_write {
+        interest = std.sys.Interest.with(interest, .Writable)
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        io_err => fail redact_smtp_err("poll open failed: ${io_err}"),
+    }
+    let token = std.sys.Token { raw: 1 }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, fd, token, interest)?
+        .Ok(())
+    } catch {
+        io_err => .Err(io_err),
+    }
+    if reg_res is .Err(io_err) {
+        let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+        fail redact_smtp_err("poll register failed: ${io_err}")
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let wait_res: Result<u64, std.sys.IoError> = try {
+        let count = std.sys.Poll.wait(mut poller, mut events, .Some(remaining))?
+        .Ok(count)
+    } catch {
+        io_err => .Err(io_err),
+    }
+    let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+    match wait_res {
+        .Ok(count) => {
+            if count == 0 {
+                fail SmtpError { message: "SMTP operation timed out" }
+            }
+        },
+        .Err(io_err) => fail redact_smtp_err("poll wait failed: ${io_err}"),
+    }
+}
+
+priv fn parse_seed_32(raw: Vec<u8>) -> [u8; 32] fails { SmtpError } {
+    if raw.len() != 32 {
+        fail SmtpError { message: "CSPRNG did not return 32 bytes for TLS handshake" }
+    }
+    [
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+        raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+    ]
+}
+
+priv fn upgrade_to_tls(
+    move fd: std.os.Fd,
+    server_host: str,
+    deadline_ns: u64,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { SmtpError } {
+    let server_name = try {
+        tls.ServerName.parse(server_host)?
+    } catch {
+        tls.BadServerName {} => {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            fail SmtpError { message: "invalid TLS server name" }
+        },
+    }
+    let roots = try {
+        tls.TrustStore.system()?
+    } catch {
+        err => {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            fail redact_smtp_err(tls_err_msg(err))
+        },
+    }
+    let seed_vec = try {
+        std.sys.Random.bytes(32)?
+    } catch {
+        std.os.Errno { .. } => {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            fail SmtpError { message: "failed to gather randomness for TLS handshake" }
+        },
+    }
+    let seed = try {
+        parse_seed_32(seed_vec)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            fail e
+        },
+    }
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .Ok(())
+    } catch {
+        io_err => .Err(io_err),
+    }
+    if nb_res is .Err(io_err) {
+        let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+        fail redact_smtp_err("failed to configure non-blocking socket: ${io_err}")
+    }
+    let now = std.sys.Clock.wall()
+    let cfg = tls.ClientConfig {
+        server_name,
+        roots,
+        alpn: [],
+        sig_schemes: [],
+    }
+    let hs = tls.io.Handshake.client_manual(move cfg, move fd, seed, now)
+    loop (cur: tls.io.Handshake = hs) {
+        let drive = try {
+            tls.io.Handshake.advance(move cur)?
+        } catch {
+            err => fail redact_smtp_err(tls_err_msg(err)),
+        }
+        match drive {
+            .Open { stream } => break stream,
+            .Waiting { hs: next } => {
+                let wait_res: Result<(), SmtpError> = try {
+                    wait_fd(next.borrow_fd(), next.wants_write(), deadline_ns)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                if wait_res is .Err(e) {
+                    tls.io.Handshake.close(move next)
+                    fail e
+                }
+                continue(next)
+            },
+        }
+    }
+}
+
+priv fn plain_send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { SmtpError } {
+    try {
+        std.sys.Net.send(fd, data)?
+    } catch {
+        io_err => fail redact_smtp_err("SMTP write failed: ${io_err}"),
+    }
+}
+
+priv fn find_byte(bs: [u8], needle: u8) -> Option<u64> {
+    for i in 0..bs.len() {
+        if bs[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pop_line(mut rx: std.bytes.Bytes) -> Option<str> fails { SmtpError } {
+    let view = rx.view_of()
+    let .Some(lf_pos) = find_byte(view, 10u8) else {
+        if view.len() > MAX_REPLY_LINE_BYTES {
+            fail SmtpError { message: "SMTP server reply line exceeded maximum length" }
+        }
+        return .None
+    }
+    let line_end = if lf_pos > 0 && view[lf_pos - 1] == 13u8 { lf_pos - 1 } else { lf_pos }
+    let line = try {
+        std.text.from_utf8_slice(view[0..line_end])?
+    } catch {
+        std.Malformed { .. } => fail SmtpError { message: "SMTP server returned invalid UTF-8" },
+    }
+    let keep_from = lf_pos + 1
+    let remaining = std.bytes.Bytes.with_capacity(view.len() - keep_from)
+    if keep_from < view.len() {
+        remaining.push_bytes(view[keep_from..view.len()])
+    }
+    rx = remaining
+    .Some(line)
+}
+
+priv fn parse_reply_code(line: str) -> Option<(u64, bool)> {
+    if line.len() < 3 {
+        return .None
+    }
+    if !std.text.is_ascii_digit(line.byte(0)) ||
+       !std.text.is_ascii_digit(line.byte(1)) ||
+       !std.text.is_ascii_digit(line.byte(2)) {
+        return .None
+    }
+    let code = (line.byte(0) - 48u8).to_u64() * 100 +
+               (line.byte(1) - 48u8).to_u64() * 10 +
+               (line.byte(2) - 48u8).to_u64()
+    let more = line.len() > 3 && line.byte(3) == 45u8
+    .Some((code, more))
+}
+
+priv fn plain_read_line(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> str needs { std.sys.Net } fails { SmtpError } {
+    loop {
+        if pop_line(mut rx)? is .Some(line) {
+            break line
+        }
+        let n = try {
+            std.sys.Net.recv(fd, mut rx)?
+        } catch {
+            io_err => fail redact_smtp_err("SMTP read failed: ${io_err}"),
+        }
+        if n == 0 {
+            fail SmtpError { message: "SMTP server closed connection unexpectedly" }
+        }
+    }
+}
+
+priv fn plain_read_reply(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> (u64, str) needs { std.sys.Net } fails { SmtpError } {
+    let full = ""
+    loop {
+        let line = plain_read_line(fd, mut rx)?
+        if !full.is_empty() {
+            full.push("\n")
+        }
+        full.push(line)
+        match parse_reply_code(line) {
+            .Some((code, false)) => break (code, full),
+            .Some((_, true)) => continue,
+            .None => fail SmtpError { message: "malformed SMTP reply" },
+        }
+    }
+}
+
+priv fn tls_flush_all(
+    move s: tls.io.Stream,
+    deadline_ns: u64,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SmtpError } {
+    let cur = s
+    loop {
+        match cur.flush() {
+            .Done => break cur,
+            .Pending => {
+                let wait_res: Result<(), SmtpError> = try {
+                    wait_fd(cur.borrow_fd(), true, deadline_ns)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                if wait_res is .Err(e) {
+                    tls.io.Stream.close(move cur)
+                    fail e
+                }
+                continue
+            },
+            .Failed { error } => {
+                tls.io.Stream.close(move cur)
+                fail redact_smtp_err(tls_err_msg(error))
+            },
+        }
+    }
+}
+
+priv fn tls_send_all(
+    move s: tls.io.Stream,
+    data: [u8],
+    deadline_ns: u64,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SmtpError } {
+    let total = data.len()
+    let offset: u64 = 0
+    loop (cur: tls.io.Stream = s) {
+        if offset >= total {
+            break tls_flush_all(move cur, deadline_ns)?
+        }
+        let chunk_end = if offset + 16384 < total { offset + 16384 } else { total }
+        let (next, flow) = tls.io.Stream.write(move cur, data[offset..chunk_end])
+        match flow {
+            .Moved { n } => {
+                offset += n
+                continue(next)
+            },
+            .Blocked => {
+                let wait_res: Result<(), SmtpError> = try {
+                    wait_fd(next.borrow_fd(), next.wants_write(), deadline_ns)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                if wait_res is .Err(e) {
+                    tls.io.Stream.close(move next)
+                    fail e
+                }
+                continue(next)
+            },
+            .Ended => {
+                tls.io.Stream.close(move next)
+                fail SmtpError { message: "SMTP TLS connection closed during write" }
+            },
+            .Failed { error } => {
+                tls.io.Stream.close(move next)
+                fail redact_smtp_err(tls_err_msg(error))
+            },
+        }
+    }
+}
+
+priv fn tls_read_line(
+    move s: tls.io.Stream,
+    mut rx: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> (tls.io.Stream, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SmtpError } {
+    loop (cur: tls.io.Stream = s) {
+        let maybe_line = try {
+            pop_line(mut rx)?
+        } catch {
+            e => {
+                tls.io.Stream.close(move cur)
+                fail e
+            },
+        }
+        if maybe_line is .Some(line) {
+            break (cur, line)
+        }
+        let (next, flow) = tls.io.Stream.read(move cur, mut rx)
+        match flow {
+            .Moved { .. } => continue(next),
+            .Blocked => {
+                let wait_res: Result<(), SmtpError> = try {
+                    wait_fd(next.borrow_fd(), next.wants_write(), deadline_ns)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                if wait_res is .Err(e) {
+                    tls.io.Stream.close(move next)
+                    fail e
+                }
+                continue(next)
+            },
+            .Ended => {
+                tls.io.Stream.close(move next)
+                fail SmtpError { message: "SMTP server closed TLS connection unexpectedly" }
+            },
+            .Failed { error } => {
+                tls.io.Stream.close(move next)
+                fail redact_smtp_err(tls_err_msg(error))
+            },
+        }
+    }
+}
+
+priv fn tls_read_reply(
+    move s: tls.io.Stream,
+    mut rx: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> (tls.io.Stream, u64, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SmtpError } {
+    let full = ""
+    loop (cur: tls.io.Stream = s) {
+        let (next, line) = tls_read_line(move cur, mut rx, deadline_ns)?
+        if !full.is_empty() {
+            full.push("\n")
+        }
+        full.push(line)
+        match parse_reply_code(line) {
+            .Some((code, false)) => break (next, code, full),
+            .Some((_, true)) => continue(next),
+            .None => {
+                tls.io.Stream.close(move next)
+                fail SmtpError { message: "malformed SMTP reply" }
+            },
+        }
+    }
+}
+
+priv fn expect_code(code: u64, expected: u64, detail: str) fails { SmtpError } {
+    if code != expected {
+        fail redact_smtp_err("SMTP server returned ${code} (expected ${expected}): ${detail}")
+    }
+}
+
+priv fn ehlo_has_token(ehlo_reply: str, token: str) -> bool {
+    let upper_reply = std.text.ascii_upper_str(ehlo_reply)
+    let upper_tok = std.text.ascii_upper_str(token)
+    upper_reply.contains(upper_tok)
+}
+
+priv fn ehlo_supports_auth(ehlo_reply: str, mechanism: str) -> bool {
+    let upper_mech = std.text.ascii_upper_str(mechanism)
+    let lines = ehlo_reply.lines()
+    for i in 0..lines.len() {
+        let line = std.text.ascii_upper_str(lines[i])
+        if line.contains("AUTH ") || line.contains("AUTH=") {
+            let tokens = line.replace("=", " ").split(" ")
+            for t in tokens {
+                if t.trim() == upper_mech {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn build_auth_plain_cmd(email: str, password: str) -> str {
+    let creds = std.bytes.Bytes.new()
+    creds.push_byte(0u8)
+    creds.push_str(email)
+    creds.push_byte(0u8)
+    creds.push_str(password)
+    let b64 = std.enc.base64_str(creds.view_of(), .Standard)
+    "AUTH PLAIN ${b64}\r\n"
+}
+
+priv fn smtp_send_tls_session(
+    move s: tls.io.Stream,
+    mut rx: std.bytes.Bytes,
+    profile: r10n.settings.SmtpProfile,
+    password: str,
+    msg: MimeMessage,
+    already_greeted: bool,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SmtpError } {
+    let cur = s
+    if !already_greeted {
+        let (s1, code, text) = tls_read_reply(move cur, mut rx, deadline_ns)?
+        if code != 220 {
+            tls.io.Stream.close(move s1)
+            fail redact_smtp_err("SMTP greeting failed (${code}): ${text}")
+        }
+        cur = s1
+    }
+
+    let ehlo = std.bytes.of_str("EHLO r10n.local\r\n")
+    let s2 = tls_send_all(move cur, ehlo.view_of(), deadline_ns)?
+    let (s3, ehlo_code, ehlo_text) = tls_read_reply(move s2, mut rx, deadline_ns)?
+    if ehlo_code != 250 {
+        tls.io.Stream.close(move s3)
+        fail redact_smtp_err("EHLO failed (${ehlo_code}): ${ehlo_text}")
+    }
+    cur = s3
+
+    if !password.is_empty() {
+        let use_plain = ehlo_supports_auth(ehlo_text, "PLAIN")
+        let use_login = ehlo_supports_auth(ehlo_text, "LOGIN")
+        if use_plain || !use_login {
+            let cmd = std.bytes.of_str(build_auth_plain_cmd(profile.email, password))
+            let sa = tls_send_all(move cur, cmd.view_of(), deadline_ns)?
+            let (sb, auth_code, auth_text) = tls_read_reply(move sa, mut rx, deadline_ns)?
+            if auth_code != 235 {
+                tls.io.Stream.close(move sb)
+                fail redact_smtp_err("SMTP AUTH PLAIN failed (${auth_code}): ${auth_text}")
+            }
+            cur = sb
+        } else {
+            let init_cmd = std.bytes.of_str("AUTH LOGIN\r\n")
+            let sa = tls_send_all(move cur, init_cmd.view_of(), deadline_ns)?
+            let (sb, c1, t1) = tls_read_reply(move sa, mut rx, deadline_ns)?
+            if c1 != 334 {
+                tls.io.Stream.close(move sb)
+                fail redact_smtp_err("SMTP AUTH LOGIN rejected (${c1}): ${t1}")
+            }
+            let user_b64 = std.enc.base64_str(std.bytes.of_str(profile.email).view_of(), .Standard)
+            let user_cmd = std.bytes.of_str("${user_b64}\r\n")
+            let sc = tls_send_all(move sb, user_cmd.view_of(), deadline_ns)?
+            let (sd, c2, t2) = tls_read_reply(move sc, mut rx, deadline_ns)?
+            if c2 != 334 {
+                tls.io.Stream.close(move sd)
+                fail redact_smtp_err("SMTP AUTH LOGIN username rejected (${c2}): ${t2}")
+            }
+            let pass_b64 = std.enc.base64_str(std.bytes.of_str(password).view_of(), .Standard)
+            let pass_cmd = std.bytes.of_str("${pass_b64}\r\n")
+            let se = tls_send_all(move sd, pass_cmd.view_of(), deadline_ns)?
+            let (sf, c3, t3) = tls_read_reply(move se, mut rx, deadline_ns)?
+            if c3 != 235 {
+                tls.io.Stream.close(move sf)
+                fail redact_smtp_err("SMTP AUTH LOGIN failed (${c3}): ${t3}")
+            }
+            cur = sf
+        }
+    }
+
+    let clean_from = sanitize_addr(profile.email)
+    let clean_to = sanitize_addr(msg.to_addr)
+    let mail_from = std.bytes.of_str("MAIL FROM:<${clean_from}>\r\n")
+    let sm = tls_send_all(move cur, mail_from.view_of(), deadline_ns)?
+    let (sm2, mcode, mtext) = tls_read_reply(move sm, mut rx, deadline_ns)?
+    if mcode != 250 {
+        tls.io.Stream.close(move sm2)
+        fail redact_smtp_err("SMTP MAIL FROM rejected (${mcode}): ${mtext}")
+    }
+
+    let rcpt_to = std.bytes.of_str("RCPT TO:<${clean_to}>\r\n")
+    let sr = tls_send_all(move sm2, rcpt_to.view_of(), deadline_ns)?
+    let (sr2, rcode, rtext) = tls_read_reply(move sr, mut rx, deadline_ns)?
+    if rcode != 250 && rcode != 251 {
+        tls.io.Stream.close(move sr2)
+        fail redact_smtp_err("SMTP RCPT TO rejected (${rcode}): ${rtext}")
+    }
+
+    let data_cmd = std.bytes.of_str("DATA\r\n")
+    let sd1 = tls_send_all(move sr2, data_cmd.view_of(), deadline_ns)?
+    let (sd2, dcode, dtext) = tls_read_reply(move sd1, mut rx, deadline_ns)?
+    if dcode != 354 {
+        tls.io.Stream.close(move sd2)
+        fail redact_smtp_err("SMTP DATA rejected (${dcode}): ${dtext}")
+    }
+
+    let mime = build_mime_message(msg)
+    let body_bytes = dot_stuff_for_data(mime)
+    let sb1 = tls_send_all(move sd2, body_bytes.view_of(), deadline_ns)?
+    let (sb2, bcode, btext) = tls_read_reply(move sb1, mut rx, deadline_ns)?
+    if bcode != 250 {
+        tls.io.Stream.close(move sb2)
+        fail redact_smtp_err("SMTP message rejected (${bcode}): ${btext}")
+    }
+
+    let quit_cmd = std.bytes.of_str("QUIT\r\n")
+    let sq_opt: Option<tls.io.Stream> = try {
+        .Some(tls_send_all(move sb2, quit_cmd.view_of(), deadline_ns)?)
+    } catch {
+        SmtpError { .. } => .None,
+    }
+    match move sq_opt {
+        .Some(sq) => tls.io.Stream.close(move sq),
+        .None => (),
+    }
+}
+
+priv fn smtp_send_plain_session(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    profile: r10n.settings.SmtpProfile,
+    password: str,
+    msg: MimeMessage,
+    ehlo_text: str,
+) needs { std.sys.Net } fails { SmtpError } {
+    if !password.is_empty() {
+        let use_plain = ehlo_supports_auth(ehlo_text, "PLAIN")
+        let use_login = ehlo_supports_auth(ehlo_text, "LOGIN")
+        if use_plain || !use_login {
+            let cmd = std.bytes.of_str(build_auth_plain_cmd(profile.email, password))
+            plain_send_all(fd, cmd.view_of())?
+            let (code, text) = plain_read_reply(fd, mut rx)?
+            expect_code(code, 235, text)?
+        } else {
+            let init_cmd = std.bytes.of_str("AUTH LOGIN\r\n")
+            plain_send_all(fd, init_cmd.view_of())?
+            let (c1, t1) = plain_read_reply(fd, mut rx)?
+            expect_code(c1, 334, t1)?
+            let user_b64 = std.enc.base64_str(std.bytes.of_str(profile.email).view_of(), .Standard)
+            let user_cmd = std.bytes.of_str("${user_b64}\r\n")
+            plain_send_all(fd, user_cmd.view_of())?
+            let (c2, t2) = plain_read_reply(fd, mut rx)?
+            expect_code(c2, 334, t2)?
+            let pass_b64 = std.enc.base64_str(std.bytes.of_str(password).view_of(), .Standard)
+            let pass_cmd = std.bytes.of_str("${pass_b64}\r\n")
+            plain_send_all(fd, pass_cmd.view_of())?
+            let (c3, t3) = plain_read_reply(fd, mut rx)?
+            expect_code(c3, 235, t3)?
+        }
+    }
+
+    let clean_from = sanitize_addr(profile.email)
+    let clean_to = sanitize_addr(msg.to_addr)
+    let mail_from = std.bytes.of_str("MAIL FROM:<${clean_from}>\r\n")
+    plain_send_all(fd, mail_from.view_of())?
+    let (mcode, mtext) = plain_read_reply(fd, mut rx)?
+    expect_code(mcode, 250, mtext)?
+
+    let rcpt_to = std.bytes.of_str("RCPT TO:<${clean_to}>\r\n")
+    plain_send_all(fd, rcpt_to.view_of())?
+    let (rcode, rtext) = plain_read_reply(fd, mut rx)?
+    if rcode != 250 && rcode != 251 {
+        fail redact_smtp_err("SMTP RCPT TO rejected (${rcode}): ${rtext}")
+    }
+
+    let data_cmd = std.bytes.of_str("DATA\r\n")
+    plain_send_all(fd, data_cmd.view_of())?
+    let (dcode, dtext) = plain_read_reply(fd, mut rx)?
+    expect_code(dcode, 354, dtext)?
+
+    let mime = build_mime_message(msg)
+    let body_bytes = dot_stuff_for_data(mime)
+    plain_send_all(fd, body_bytes.view_of())?
+    let (bcode, btext) = plain_read_reply(fd, mut rx)?
+    expect_code(bcode, 250, btext)?
+
+    let quit_cmd = std.bytes.of_str("QUIT\r\n")
+    let _ = try { plain_send_all(fd, quit_cmd.view_of())? } catch { SmtpError { .. } => () }
+}
+
+priv fn smtp_send_once(
+    profile: r10n.settings.SmtpProfile,
+    password: str,
+    msg: MimeMessage,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { SmtpError } {
+    if profile.smtp_port < 1 || profile.smtp_port > 65535 {
+        fail SmtpError { message: "SMTP port must be between 1 and 65535" }
+    }
+    let port = profile.smtp_port.to_u16()
+    let fd = connect_tcp(profile.smtp_server, port)?
+    let deadline_ns = std.sys.Clock.now() + SMTP_TIMEOUT_NS
+    let rx = std.bytes.Bytes.new()
+
+    if port == 465u16 {
+        let stream = upgrade_to_tls(move fd, profile.smtp_server, deadline_ns)?
+        smtp_send_tls_session(move stream, mut rx, profile, password, msg, false, deadline_ns)?
+        return
+    }
+
+    let greet_res: Result<str, SmtpError> = try {
+        let (gcode, gtext) = plain_read_reply(fd, mut rx)?
+        expect_code(gcode, 220, gtext)?
+        let ehlo_cmd = std.bytes.of_str("EHLO r10n.local\r\n")
+        plain_send_all(fd, ehlo_cmd.view_of())?
+        let (ecode, etext) = plain_read_reply(fd, mut rx)?
+        expect_code(ecode, 250, etext)?
+        .Ok(etext)
+    } catch {
+        e => .Err(e),
+    }
+    let ehlo_text = match greet_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            fail e
+        },
+    }
+
+    if profile.use_tls {
+        if !ehlo_has_token(ehlo_text, "STARTTLS") {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            fail SmtpError { message: "SMTP server does not advertise STARTTLS" }
+        }
+        let st_res: Result<(), SmtpError> = try {
+            let st_cmd = std.bytes.of_str("STARTTLS\r\n")
+            plain_send_all(fd, st_cmd.view_of())?
+            let (scode, stext) = plain_read_reply(fd, mut rx)?
+            expect_code(scode, 220, stext)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        if st_res is .Err(e) {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            fail e
+        }
+        if rx.len() > 0 {
+            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            fail SmtpError { message: "unexpected buffered plaintext bytes after STARTTLS" }
+        }
+        let tls_rx = std.bytes.Bytes.new()
+        let stream = upgrade_to_tls(move fd, profile.smtp_server, deadline_ns)?
+        smtp_send_tls_session(move stream, mut tls_rx, profile, password, msg, true, deadline_ns)?
+        return
+    }
+
+    let plain_res: Result<(), SmtpError> = try {
+        smtp_send_plain_session(fd, mut rx, profile, password, msg, ehlo_text)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+    if plain_res is .Err(e) {
+        fail e
+    }
+}
+
+/// Live SMTP transport supporting implicit TLS (port 465), STARTTLS (`use_tls`),
+/// `AUTH PLAIN` / `AUTH LOGIN`, dot-stuffing, and 3 retries with exponential backoff.
+pub layer SmtpTransport.Live: SmtpTransport needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn send(profile: r10n.settings.SmtpProfile, password: str, msg: MimeMessage) fails { SmtpError } {
+        let backoff_ns = SMTP_BASE_BACKOFF_NS
+        let last_err = SmtpError { message: "SMTP delivery failed" }
+        for attempt in 1..=SMTP_MAX_RETRIES {
+            let res: Result<(), SmtpError> = try {
+                smtp_send_once(profile, password, msg)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            match res {
+                .Ok(()) => return,
+                .Err(e) => {
+                    last_err = e
+                    if attempt < SMTP_MAX_RETRIES {
+                        std.sys.Clock.sleep(std.time.Duration { ns: backoff_ns })
+                        backoff_ns = backoff_ns * 2
+                    }
+                },
+            }
+        }
+        fail last_err
+    }
+}
+
+priv fn parse_recipients_csv(csv_text: str) -> Vec<Recipient> fails { r10n.registry.ValidationError } {
+    let raw = std.bytes.of_str(csv_text)
+    let bytes = raw.view_of()
+    let bom = csv.bom_len(bytes)
+    let data = if bom > 0 { bytes[bom..bytes.len()] } else { bytes }
+
+    let opts = csv.Options.rfc4180()
+    let cur = csv.Cursor.new(0, 1)
+    let rec = csv.OwnedRecord.new()
+
+    let header_row = try {
+        csv.Cursor.next_record(mut cur, data, opts, mut rec)?
+    } catch {
+        err => fail r10n.registry.ValidationError { message: "failed to parse recipients CSV header: ${err}" },
+    }
+    if header_row is .None {
+        return []
+    }
+
+    let name_col: Option<u64> = .None
+    let email_col: Option<u64> = .None
+    for i in 0..rec.len() {
+        let col_raw = try {
+            std.text.from_utf8_slice(rec.field(i))?
+        } catch {
+            std.Malformed { .. } => "",
+        }
+        let col_str = col_raw.trim()
+        let lower = std.text.ascii_lower_str(col_str)
+        if lower == "name" && name_col is .None {
+            name_col = .Some(i)
+        } else if lower == "email" && email_col is .None {
+            email_col = .Some(i)
+        }
+    }
+
+    let .Some(n_idx) = name_col else {
+        fail r10n.registry.ValidationError { message: "recipients CSV must contain Name and Email columns" }
+    }
+    let .Some(e_idx) = email_col else {
+        fail r10n.registry.ValidationError { message: "recipients CSV must contain Name and Email columns" }
+    }
+
+    let recipients: Vec<Recipient> = []
+    loop {
+        let next_row = try {
+            csv.Cursor.next_record(mut cur, data, opts, mut rec)?
+        } catch {
+            err => fail r10n.registry.ValidationError { message: "failed to parse recipients CSV row: ${err}" },
+        }
+        if next_row is .None {
+            break
+        }
+        if n_idx >= rec.len() || e_idx >= rec.len() {
+            continue
+        }
+        let name_raw = try {
+            std.text.from_utf8_slice(rec.field(n_idx))?
+        } catch {
+            std.Malformed { .. } => "",
+        }
+        let name = name_raw.trim()
+        let email_raw = try {
+            std.text.from_utf8_slice(rec.field(e_idx))?
+        } catch {
+            std.Malformed { .. } => "",
+        }
+        let email = email_raw.trim()
+        if !name.is_empty() && !email.is_empty() {
+            recipients.push(Recipient { name, email })
+        }
+    }
+    recipients
+}
+
+priv fn collect_certificates(dir: str) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let certs: Map<str, str> = Map.new()
+    if dir.is_empty() || !std.sys.Fs.exists(dir)? {
+        return certs
+    }
+    let entries = std.sys.Fs.list(dir)?
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry.kind == .Dir {
+            continue
+        }
+        let lower = std.text.ascii_lower_str(entry.name)
+        if lower.ends_with(".pdf") && entry.name.len() > 4 {
+            let stem = entry.name[0..entry.name.len() - 4].clone()
+            certs.insert(stem, std.path.join(dir, entry.name))
+        }
+    }
+    certs
+}
+
+priv fn file_basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 {
+        path.clone()
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+priv fn build_email_summary_json(
+    sent: u64,
+    failed: u64,
+    total: u64,
+    failed_emails: Vec<str>,
+    missing_certificates: Vec<str>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"sent\":")
+    out.push_u64(sent)
+    out.push_str(",\"failed\":")
+    out.push_u64(failed)
+    out.push_str(",\"total\":")
+    out.push_u64(total)
+    out.push_str(",\"failed_emails\":[")
+    for i in 0..failed_emails.len() {
+        if i > 0 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, r10n.events.redact_email_text(failed_emails[i]))
+    }
+    out.push_str("],\"missing_certificates\":[")
+    for i in 0..missing_certificates.len() {
+        if i > 0 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, missing_certificates[i])
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Runs the personalized bulk email automation using the configured SMTP profile,
+/// credential store secret, recipients CSV, body template, and optional PDF attachments.
+pub fn run(
+    payload: Map<str, r10n.registry.FieldValue>,
+    doc: r10n.settings.Document,
+) -> r10n.registry.AutomationResult needs { std.sys.Fs, r10n.secrets.SecretStore, r10n.events.EventSink, SmtpTransport } fails { std.sys.IoError, SmtpError, r10n.registry.ValidationError } {
+    let requested_profile = r10n.registry.get_str(payload, "smtp_profile", "")
+    let profile_name = r10n.settings.resolve_profile_name(requested_profile, doc.active_smtp_profile)
+    if profile_name.is_empty() {
+        profile_name = "default"
+    }
+    let profile = match doc.smtp_profiles.lookup(profile_name) {
+        .Some(p) => p,
+        .None => fail r10n.registry.ValidationError {
+            message: "SMTP profile \"${profile_name}\" does not exist",
+        },
+    }
+    if profile.smtp_server.is_empty() || profile.smtp_port < 1 || profile.smtp_port > 65535 || profile.email.is_empty() {
+        fail r10n.registry.ValidationError {
+            message: "SMTP profile \"${profile_name}\" needs a server, valid port (1-65535), and sender address",
+        }
+    }
+    let password = match r10n.secrets.SecretStore.get(profile_name) {
+        .Some(pw) if !pw.is_empty() => pw,
+        _ => fail SmtpError {
+            message: "missing password for SMTP profile \"${profile_name}\"",
+        },
+    }
+
+    let recipients_file = r10n.registry.get_str(payload, "recipients_file", "").trim()
+    if recipients_file.is_empty() {
+        fail r10n.registry.ValidationError { message: "recipients_file is required" }
+    }
+    let body_file = r10n.registry.get_str(payload, "body_file", "").trim()
+    if body_file.is_empty() {
+        fail r10n.registry.ValidationError { message: "body_file is required" }
+    }
+    let attachments_dir = r10n.registry.get_str(payload, "attachments_directory", "r10n-output/fill-pdfs")
+
+    let csv_text = try {
+        std.sys.Fs.read_text(recipients_file)?
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        std.Malformed { .. } => fail r10n.registry.ValidationError { message: "recipients_file is not valid UTF-8" },
+    }
+    let body_template = try {
+        std.sys.Fs.read_text(body_file)?
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        std.Malformed { .. } => fail r10n.registry.ValidationError { message: "body_file is not valid UTF-8" },
+    }
+
+    let recipients = parse_recipients_csv(csv_text)?
+    if recipients.len() == 0 {
+        let raw_json = build_email_summary_json(0, 0, 0, [], [])
+        return r10n.registry.AutomationResult {
+            success: false,
+            status: "failed",
+            summary: [("Sent", "0"), ("Failed", "0"), ("Total", "0")],
+            artifacts: [],
+            raw_json,
+        }
+    }
+
+    let cert_files = collect_certificates(attachments_dir)?
+    let total = recipients.len()
+    let sent: u64 = 0
+    let failed: u64 = 0
+    let failed_emails: Vec<str> = []
+    let missing_certs: Vec<str> = []
+
+    for i in 0..total {
+        let recipient = recipients[i]
+        let step = i + 1
+        r10n.events.EventSink.emit(.Progress {
+            current: step,
+            total,
+            has_total: true,
+            message: r10n.events.redact_email_text("Sending ${step}/${total} to ${recipient.name} (${recipient.email})"),
+            stage: "send",
+        })
+
+        let attachment_name = ""
+        let attachment_bytes: Vec<u8> = []
+        match find_matching_certificate(recipient.name, cert_files) {
+            .Some(cert_path) => {
+                attachment_name = file_basename(cert_path)
+                attachment_bytes = std.sys.Fs.read(cert_path)?
+            },
+            .None => {
+                missing_certs.push(recipient.name.clone())
+                r10n.events.EventSink.emit(.Log {
+                    level: "warn",
+                    message: r10n.events.redact_email_text("No matching certificate found for ${recipient.name}"),
+                })
+            },
+        }
+
+        let body = body_template.replace("{name}", recipient.name)
+        let msg = MimeMessage {
+            from_addr: profile.email.clone(),
+            to_addr: recipient.email.clone(),
+            subject: profile.subject.clone(),
+            body,
+            attachment_name,
+            attachment_bytes,
+        }
+
+        let send_res: Result<(), str> = try {
+            SmtpTransport.send(profile, password, msg)?
+            .Ok(())
+        } catch {
+            SmtpError { message } => .Err(message),
+        }
+        match send_res {
+            .Ok(()) => {
+                sent += 1
+                r10n.events.EventSink.emit(.Log {
+                    level: "info",
+                    message: r10n.events.redact_email_text("Sent email to ${recipient.email}"),
+                })
+            },
+            .Err(err_msg) => {
+                failed += 1
+                let redacted_email = r10n.events.redact_email_text(recipient.email)
+                failed_emails.push(redacted_email)
+                r10n.events.EventSink.emit(.Log {
+                    level: "error",
+                    message: r10n.events.redact_email_text("Failed to send email to ${recipient.email}: ${err_msg}"),
+                })
+            },
+        }
+    }
+
+    let success = failed == 0
+    let status = if success { "succeeded" } else { "failed" }
+    let raw_json = build_email_summary_json(sent, failed, total, failed_emails, missing_certs)
+    let summary: Vec<(str, str)> = [
+        ("Sent", "$sent"),
+        ("Failed", "$failed"),
+        ("Total", "$total"),
+        ("Missing certificates", "${missing_certs.len()}"),
+    ]
+
+    r10n.registry.AutomationResult {
+        success,
+        status,
+        summary,
+        artifacts: [],
+        raw_json,
+    }
+}

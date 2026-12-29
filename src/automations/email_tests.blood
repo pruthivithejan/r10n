@@ -1,0 +1,265 @@
+namespace r10n.automations.email
+
+test "normalize_name_for_matching strips punctuation collapses spaces and lowercases" {
+    assert normalize_name_for_matching("Alice Smith") == "alice_smith"
+    assert normalize_name_for_matching("  Dr. Bob-O'Brien  ") == "dr_bobobrien"
+    assert normalize_name_for_matching("Jane   Marie\tDoe") == "jane_marie_doe"
+    assert normalize_name_for_matching("User_42 (VIP)") == "user_42_vip"
+    assert normalize_name_for_matching("   ") == ""
+    assert normalize_name_for_matching("---!!!") == ""
+}
+
+test "find_matching_certificate exact partial and none" {
+    let certs: Map<str, str> = Map.new()
+    certs.insert("cert_alice_smith", "certs/cert_alice_smith.pdf")
+    certs.insert("2026_bob_johnson_award", "certs/2026_bob_johnson_award.pdf")
+
+    assert find_matching_certificate("Alice Smith", certs) == .Some("certs/cert_alice_smith.pdf")
+    assert find_matching_certificate("Alice  Smith!", certs) == .Some("certs/cert_alice_smith.pdf")
+    assert find_matching_certificate("Bob M. Johnson", certs) == .Some("certs/2026_bob_johnson_award.pdf")
+    assert find_matching_certificate("Charlie Brown", certs) == .None
+    assert find_matching_certificate("   ", certs) == .None
+}
+
+test "build_mime_message formats multipart mixed with wrapped base64 and sanitizes headers" {
+    let payload_bytes: Vec<u8> = []
+    for i in 0..90 {
+        payload_bytes.push((65 + (i % 26)).to_u8())
+    }
+    let msg = MimeMessage {
+        from_addr: "sender@example.com\r\nBcc: evil@example.com",
+        to_addr: "alice@example.com\nInjected: yes",
+        subject: "Hello\r\nWorld",
+        body: "Line 1\nLine 2\r\nLine 3",
+        attachment_name: "alice\"cert\r\n.pdf",
+        attachment_bytes: payload_bytes,
+    }
+    let mime = build_mime_message(msg)
+
+    assert mime.contains("From: sender@example.comBcc: evil@example.com\r\n")
+    assert mime.contains("To: alice@example.comInjected: yes\r\n")
+    assert mime.contains("Subject: HelloWorld\r\n")
+    assert !mime.contains("\r\nBcc:")
+    assert !mime.contains("\r\nInjected:")
+    assert mime.contains("MIME-Version: 1.0\r\n")
+    assert mime.contains("Content-Type: multipart/mixed; boundary=\"")
+    assert mime.contains("Content-Type: text/plain; charset=utf-8\r\n")
+    assert mime.contains("Line 1\r\nLine 2\r\nLine 3\r\n")
+    assert mime.contains("Content-Type: application/pdf; name=\"alice_cert.pdf\"\r\n")
+    assert mime.contains("Content-Transfer-Encoding: base64\r\n")
+    assert mime.contains("Content-Disposition: attachment; filename=\"alice_cert.pdf\"\r\n")
+
+    // Verify base64 lines do not exceed 76 chars.
+    let lines = mime.split("\r\n")
+    let saw_76 = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if !line.contains(" ") && !line.contains(":") && !line.starts_with("--") && line.len() > 0 {
+            assert line.len() <= 76
+            if line.len() == 76 {
+                saw_76 = true
+            }
+        }
+    }
+    assert saw_76
+}
+
+test "build_mime_message without attachment omits attachment part" {
+    let msg = MimeMessage {
+        from_addr: "sender@example.com",
+        to_addr: "bob@example.com",
+        subject: "Plain",
+        body: "Hello Bob",
+        attachment_name: "",
+        attachment_bytes: [],
+    }
+    let mime = build_mime_message(msg)
+    assert mime.contains("Content-Type: multipart/mixed;")
+    assert mime.contains("Content-Type: text/plain; charset=utf-8\r\n")
+    assert !mime.contains("Content-Transfer-Encoding: base64")
+    assert !mime.contains("Content-Disposition: attachment")
+}
+
+test "dot_stuff_for_data doubles leading dots and terminates with CRLF dot CRLF" {
+    let raw = "Hello\r\n.hidden\r\n..two\r\nEnd\r\n"
+    let stuffed = dot_stuff_for_data(raw)
+    let text = std.text.from_utf8(stuffed)?
+    assert text == "Hello\r\n..hidden\r\n...two\r\nEnd\r\n.\r\n"
+}
+
+test "ehlo capability and reply parsing helpers" {
+    let ehlo = "250-smtp.example.com\n250-STARTTLS\n250-AUTH PLAIN LOGIN\n250 OK"
+    assert ehlo_has_token(ehlo, "STARTTLS")
+    assert ehlo_supports_auth(ehlo, "PLAIN")
+    assert ehlo_supports_auth(ehlo, "LOGIN")
+    assert !ehlo_supports_auth(ehlo, "CRAM-MD5")
+
+    assert parse_reply_code("250-more") == .Some((250, true))
+    assert parse_reply_code("250 OK") == .Some((250, false))
+    assert parse_reply_code("bad") == .None
+
+    let plain_cmd = build_auth_plain_cmd("a@b.co", "pw")
+    assert plain_cmd.starts_with("AUTH PLAIN ")
+    assert plain_cmd.ends_with("\r\n")
+}
+
+priv fn make_test_doc() -> r10n.settings.Document {
+    let doc = r10n.settings.defaults()
+    doc.active_smtp_profile = "work"
+    doc.smtp_profiles.insert("work", r10n.settings.SmtpProfile {
+        smtp_server: "smtp.example.com",
+        smtp_port: 587,
+        email: "organizer@example.com",
+        subject: "Your Certificate",
+        use_tls: true,
+    })
+    doc
+}
+
+test "run succeeds with memfs fixed secret mock transport and null events" {
+    let secrets: Map<str, str> = Map.new()
+    secrets.insert("work", "super-secret-password-999")
+    let doc = make_test_doc()
+
+    provide {
+        std.sys.MemFs,
+        r10n.secrets.SecretStore.Fixed(move secrets),
+        SmtpTransport.Mock,
+        r10n.events.EventSink.Null,
+    } {
+        std.sys.Fs.make_dir_all("certs")?
+        std.sys.Fs.write("recipients.csv", std.bytes.of_str("Name,Email\nAlice Smith,alice@example.com\nBob Jones,bob@example.com\n"))?
+        std.sys.Fs.write("body.txt", std.bytes.of_str("Hi {name}, thank you for attending!"))?
+        std.sys.Fs.write("certs/alice_smith_cert.pdf", std.bytes.of_str("%PDF-1.4 alice"))?
+
+        let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        payload.insert("recipients_file", .StrVal("recipients.csv"))
+        payload.insert("body_file", .StrVal("body.txt"))
+        payload.insert("attachments_directory", .StrVal("certs"))
+
+        let res = run(payload, doc)?
+        assert res.success
+        assert res.status == "succeeded"
+        assert res.raw_json.contains("\"sent\":2")
+        assert res.raw_json.contains("\"failed\":0")
+        assert res.raw_json.contains("\"total\":2")
+        assert res.raw_json.contains("Bob Jones")
+        assert !res.raw_json.contains("super-secret-password-999")
+        assert !res.raw_json.contains("alice@example.com")
+        assert !res.raw_json.contains("bob@example.com")
+    }
+}
+
+test "run tolerates missing default attachments directory" {
+    let secrets: Map<str, str> = Map.new()
+    secrets.insert("work", "pw123")
+    let doc = make_test_doc()
+
+    provide {
+        std.sys.MemFs,
+        r10n.secrets.SecretStore.Fixed(move secrets),
+        SmtpTransport.Mock,
+        r10n.events.EventSink.Null,
+    } {
+        std.sys.Fs.write("recipients.csv", std.bytes.of_str("Name,Email\nAlice Smith,alice@example.com\n"))?
+        std.sys.Fs.write("body.txt", std.bytes.of_str("Hello {name}"))?
+
+        let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        payload.insert("recipients_file", .StrVal("recipients.csv"))
+        payload.insert("body_file", .StrVal("body.txt"))
+        payload.insert("attachments_directory", .StrVal("r10n-output/fill-pdfs"))
+
+        let res = run(payload, doc)?
+        assert res.success
+        assert res.raw_json.contains("\"sent\":1")
+        assert res.raw_json.contains("Alice Smith")
+    }
+}
+
+test "run fails cleanly when profile or password is missing" {
+    let doc = r10n.settings.defaults()
+    provide {
+        std.sys.MemFs,
+        r10n.secrets.SecretStore.Empty,
+        SmtpTransport.Mock,
+        r10n.events.EventSink.Null,
+    } {
+        let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        payload.insert("recipients_file", .StrVal("r.csv"))
+        payload.insert("body_file", .StrVal("b.txt"))
+
+        let missing_profile = false
+        try {
+            let _res = run(payload, doc)?
+        } catch {
+            r10n.registry.ValidationError { .. } => missing_profile = true,
+            SmtpError { .. } => (),
+            std.sys.IoError { .. } => (),
+        }
+        assert missing_profile
+
+        let doc2 = make_test_doc()
+        let missing_pw = false
+        try {
+            let _res = run(payload, doc2)?
+        } catch {
+            SmtpError { .. } => missing_pw = true,
+            r10n.registry.ValidationError { .. } => (),
+            std.sys.IoError { .. } => (),
+        }
+        assert missing_pw
+    }
+}
+
+priv layer FailOnTarget(target: str): SmtpTransport {
+    fn send(_profile: r10n.settings.SmtpProfile, _password: str, msg: MimeMessage) fails { SmtpError } {
+        if msg.to_addr == target {
+            fail SmtpError { message: "rejected recipient ${msg.to_addr}" }
+        }
+    }
+}
+
+priv layer AssertRedactedEvents(secret: str, email_a: str, email_b: str): r10n.events.EventSink {
+    fn emit(ev: r10n.events.Event) {
+        let line = r10n.events.event_to_json(ev)
+        assert !line.contains(email_a)
+        assert !line.contains(email_b)
+        assert !line.contains(secret)
+    }
+}
+
+test "run redacts recipient email and never emits password on failure or events" {
+    let secret = "TOP_SECRET_SMTP_TOKEN_42"
+    let secrets: Map<str, str> = Map.new()
+    secrets.insert("work", secret.clone())
+    let doc = make_test_doc()
+
+    provide {
+        std.sys.MemFs,
+        r10n.secrets.SecretStore.Fixed(move secrets),
+        FailOnTarget("fail@example.com"),
+        AssertRedactedEvents(secret.clone(), "alice@example.com", "fail@example.com"),
+    } {
+        std.sys.Fs.make_dir_all("certs")?
+        std.sys.Fs.write("recipients.csv", std.bytes.of_str("Name,Email\nAlice Smith,alice@example.com\nFail User,fail@example.com\n"))?
+        std.sys.Fs.write("body.txt", std.bytes.of_str("Dear {name}, welcome!"))?
+        std.sys.Fs.write("certs/alice_smith.pdf", std.bytes.of_str("%PDF-1.4"))?
+
+        let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        payload.insert("recipients_file", .StrVal("recipients.csv"))
+        payload.insert("body_file", .StrVal("body.txt"))
+        payload.insert("attachments_directory", .StrVal("certs"))
+
+        let res = run(payload, doc)?
+        assert !res.success
+        assert res.status == "failed"
+        assert res.raw_json.contains("\"sent\":1")
+        assert res.raw_json.contains("\"failed\":1")
+        assert res.raw_json.contains("\"total\":2")
+        assert res.raw_json.contains("[redacted email]")
+        assert res.raw_json.contains("Fail User")
+        assert !res.raw_json.contains("alice@example.com")
+        assert !res.raw_json.contains("fail@example.com")
+        assert !res.raw_json.contains(secret)
+    }
+}
