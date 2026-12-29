@@ -55,37 +55,6 @@ We as contributors and maintainers pledge to make participation in r10n a harass
   blood build r10n.main -o ./r10n
   ```
 
-### untangle-codebase
-
-Use this guideline when undertaking a codebase-wide refactor, optionally focused
-on a particular area. Preserve observable behavior except for bugs fixed by the
-structural changes. Work in small, independently verified units.
-
-1. **Agree on scope.** In addition to untangling, ask whether to remove comments
-   that only restate the code and whether to remove tests that cannot catch a
-   real bug or repair tests that fail without one. Only perform the selected
-   optional work.
-2. **Audit before editing.** Record hidden dependencies, duplicated rules,
-   implicit ordering and related code scattered across modules; unnecessary
-   dependencies on internals or volatile details; and unused wrappers,
-   extension points and dead code. Record special cases, including single-value
-   branches, caller-specific parameters, swallowed exceptions, retries, sleeps
-   and disabled tests. Check whether each serves a real requirement before
-   changing it.
-3. **Redesign around change.** Put rules that change together together, separate
-   those that change independently, and depend on stable contracts. Consider
-   namespaces, service/layer boundaries, public APIs, and error types.
-4. **Implement and verify.** Apply the decisions in focused steps, retaining
-   compatibility cases that remain necessary. Check behavior at each step and
-   keep a regression safety net. If comment cleanup was selected, retain
-   explanations of external constraints and remove comments made redundant by
-   the code. If test cleanup was selected, do it last: retain tests that detect
-   observable regressions and rewrite tests coupled to implementation details.
-5. **Review again.** Re-examine the dependency graph and remaining special
-   cases, involve independent reviewers or agents when available, and repeat
-   for issues worth fixing. Run the relevant checks and verify the actual output
-   before declaring the work complete.
-
 ### Commit Messages
 
 Use conventional commits format:
