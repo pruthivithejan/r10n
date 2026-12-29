@@ -1,0 +1,65 @@
+namespace r10n.deps
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind != .File && st.kind != .Symlink {
+            return false
+        }
+        // On real POSIX hosts `mode` is non-zero; check any execute bit (0o111 = 73).
+        // On virtual/in-memory filesystems `mode` is 0, so treat regular files as present.
+        if st.mode == 0u16 {
+            return true
+        }
+        (st.mode & 0o111u16) != 0u16
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn check_dir(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed = dir.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let candidate = std.path.join(trimmed, name)
+    if is_executable_file(candidate) {
+        .Some(candidate)
+    } else {
+        .None
+    }
+}
+
+/// Finds an external tool executable by name.
+/// Searches `R10N_TOOLS_DIR`, `PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, and `/usr/bin`.
+pub fn find_tool(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let tool = name.trim()
+    if tool.is_empty() {
+        return .None
+    }
+    if std.path.is_abs(tool) || tool.contains("/") {
+        if is_executable_file(tool) {
+            return .Some(tool.clone())
+        }
+        return .None
+    }
+    if std.sys.Env.var("R10N_TOOLS_DIR") is .Some(tools_dir) {
+        if check_dir(tools_dir, tool) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            if check_dir(dir, tool) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    let fallbacks: Vec<str> = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+    for dir in fallbacks {
+        if check_dir(dir, tool) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}

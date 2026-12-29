@@ -1,0 +1,12 @@
+namespace r10n.version
+
+/// Semantic version of r10n, matching package.blood.
+pub const VERSION: str = "0.18.0"
+
+/// Structured event protocol version emitted in `--json` mode.
+pub const PROTOCOL_VERSION: u64 = 2
+
+/// Returns the semantic version string.
+pub fn version() -> str {
+    VERSION
+}

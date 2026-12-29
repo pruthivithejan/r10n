@@ -1,0 +1,122 @@
+namespace r10n.brand
+
+/// Primary neon foreground from the r10n palette.
+pub const NEON: str = "#12F7D6"
+
+/// Supporting electric-cyan accent.
+pub const SECONDARY: str = "#00D1FF"
+
+/// Focus and active-control accent.
+pub const ELECTRIC_BLUE: str = "#007BFF"
+
+/// Dark theme surface background.
+pub const DARK_BG: str = "#0B1320"
+
+/// Light theme surface background / dark theme body foreground.
+pub const LIGHT_FG: str = "#F8FAFF"
+
+/// Contrast-safe text/link accent for light terminals.
+pub const LIGHT_ACCENT: str = "#0058B8"
+
+/// Neutral panel surface for unselected controls on light terminals.
+pub const LIGHT_PANEL: str = "#E4E8EE"
+
+/// Neutral panel surface for unselected controls on dark terminals.
+pub const DARK_PANEL: str = "#252C3A"
+
+/// Low-emphasis chrome/instruction text on light terminals.
+pub const LIGHT_CHROME: str = "#5C6673"
+
+/// Low-emphasis chrome/instruction text on dark terminals.
+pub const DARK_CHROME: str = "#8B96A5"
+
+/// Canonical 5-line block ASCII wordmark from old/internal/brand/logo.txt.
+pub const LOGO_ASCII: str = "██████   ██  ██████  ███    ██\n██   ██ ███ ██  ████ ████   ██\n██████   ██ ██ ██ ██ ██ ██  ██\n██   ██  ██ ████  ██ ██  ██ ██\n██   ██  ██  ██████  ██   ████"
+
+/// Returns the 5 rows of the canonical r10n wordmark.
+pub fn logo_rows() -> Vec<str> {
+    LOGO_ASCII.split("\n")
+}
+
+/// Resolves theme colors for a single invocation without changing process state.
+@derive(Copy, Eq)
+pub enum Palette {
+    Dark,
+    Light,
+    System,
+}
+
+/// Parses a theme string ("dark", "light", "system") into a `Palette`.
+pub fn parse_palette(name: str) -> Palette {
+    let lower = std.text.ascii_lower_str(name.trim())
+    match lower {
+        "dark" => .Dark,
+        "light" => .Light,
+        _ => .System,
+    }
+}
+
+/// Resolves the palette from `R10N_THEME`, defaulting to `Dark` when unset.
+pub fn env_palette() -> Palette needs { std.sys.Env } {
+    match std.sys.Env.var("R10N_THEME") {
+        .Some(v) if !v.trim().is_empty() => parse_palette(v),
+        _ => .Dark,
+    }
+}
+
+priv fn pick(p: Palette, light: str, dark: str) -> str {
+    match p {
+        .Light => light.clone(),
+        .Dark => dark.clone(),
+        .System => dark.clone(),
+    }
+}
+
+/// Primary foreground/accent color for the palette.
+pub fn accent(p: Palette) -> str {
+    pick(p, LIGHT_ACCENT, NEON)
+}
+
+/// Body text color for the palette.
+pub fn foreground(p: Palette) -> str {
+    pick(p, DARK_BG, LIGHT_FG)
+}
+
+/// Supporting text color for descriptions and inactive controls.
+pub fn muted(p: Palette) -> str {
+    pick(p, LIGHT_ACCENT, SECONDARY)
+}
+
+/// Neutral surface color for unselected buttons and controls.
+pub fn panel(p: Palette) -> str {
+    pick(p, LIGHT_PANEL, DARK_PANEL)
+}
+
+/// Low-emphasis gray for instructions, metadata, and decoration.
+pub fn chrome(p: Palette) -> str {
+    pick(p, LIGHT_CHROME, DARK_CHROME)
+}
+
+/// Inactive control background color for the palette.
+pub fn surface(p: Palette) -> str {
+    pick(p, LIGHT_FG, DARK_BG)
+}
+
+/// Text color rendered on top of a primary-accented control.
+pub fn on_accent(p: Palette) -> str {
+    pick(p, LIGHT_FG, DARK_BG)
+}
+
+/// High-visibility focus indicator color shared across themes.
+pub fn focus_accent() -> str {
+    ELECTRIC_BLUE
+}
+
+/// Returns the decorative wordmark or a concise screen-reader title.
+pub fn banner(accessible: bool) -> str {
+    if accessible {
+        "r10n · routine automation"
+    } else {
+        LOGO_ASCII
+    }
+}
