@@ -1,31 +1,38 @@
 # r10n
 
-> Routine automation in a native, accessible terminal application.
+> Routine automation in a single native, accessible terminal binary written in Blood.
 
-r10n provides contacts, PDF personalization, image optimization, website image
-downloads, logo downloads, email, CSS conversion, file renaming, CSV validation,
-and Markdown-to-PDF conversion. A Go/Charm frontend provides searchable task
-selection, validated prompts, review, cancellation, and progress. Python runs
-the automation worker through a versioned JSON Lines protocol.
+r10n is a pure-Blood (`v0.0.26`) command-line and terminal UI application providing
+7 automations: `images`, `website-images`, `video`, `sinhala-font`, `fill-pdfs`,
+`email`, and `contacts`. It includes a searchable picker, validated interactive
+forms, direct CLI flag aliases, JSON input execution (`r10n run`), and protocol v2
+JSON Lines streaming (`--json`).
 
 ## Install
 
-The recommended installation is the checksum-verified standalone bundle:
+Install the standalone binary:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pruthivithejan/r10n/main/install.sh | sh
 r10n
 ```
 
-The installer supports Linux x86_64 and macOS arm64. Windows x86_64 users can
-download the standalone executable from GitHub Releases. A standalone bundle
-does not require Python or uv at runtime.
-
-Run a released version with uvx:
+Or build from a source checkout with Blood `v0.0.26`:
 
 ```bash
-uvx --from git+https://github.com/pruthivithejan/r10n.git r10n
+blood build r10n.main -o ./r10n
 ```
+
+## Optional external tools
+
+r10n discovers external tools via `R10N_TOOLS_DIR`, `PATH`, `/opt/homebrew/bin`,
+`/usr/local/bin`, and `/usr/bin`:
+
+- `cwebp` — optional for `images` and `website-images` (falls back to pure-Blood WebP encoding).
+- `ffmpeg` — required by `video` to encode MP4 output.
+- `pdftoppm` (Poppler) — required by `video` when PDF slides are included.
+- `hb-shape` (HarfBuzz) — required by `sinhala-font` in conversion mode for shaping verification.
+- OS credential store (`security` on macOS, `secret-tool` on Linux for lookup/delete) or per-process `R10N_SMTP_<PROFILE>_PASSWORD` for `email`.
 
 ## Preferences and profiles
 
@@ -36,50 +43,63 @@ r10n configure --template /path/to/template.pdf
 r10n config add-smtp-profile work
 ```
 
-Settings and named profiles are stored in the OS per-user configuration
-directory. SMTP passwords use the OS credential manager, not the JSON settings
-file. No project-local config tree or `.env` discovery is used. `r10n --accessible`
-selects linear prompts; `r10n --no-motion` disables animated progress.
+Settings and named profiles are stored in `config.json` inside the OS per-user
+configuration directory (`R10N_CONFIG_DIR`, `XDG_CONFIG_HOME/r10n`,
+`~/Library/Application Support/r10n` on macOS, or `~/.config/r10n` on Linux).
+SMTP passwords are never written to `config.json`. Global prefix flags
+`--accessible` and `--no-motion` override terminal prompt and motion settings
+for a single run.
 
 ## Automations
 
+- **Design:** `images`, `website-images`, `video`, `sinhala-font`
+- **Documents:** `fill-pdfs`
+- **Network:** `email`
+- **Utilities:** `contacts`
+
 ```bash
 r10n contacts --input /path/to/numbers.txt --output /path/to/contacts.vcf --yes
-r10n fill-pdfs --config conference --recipients /path/to/data.csv --yes
 r10n images --input /path/to/photos --output /path/to/optimized --yes
+r10n fill-pdfs --config conference --recipients /path/to/data.csv --yes
 r10n email --smtp-profile work --recipients /path/to/people.csv --body /path/to/message.txt --yes
 r10n list --json
 ```
 
-Headless execution needs complete inputs and `--yes`. The flag skips
-confirmation, not validation. See [automation guides](automations/index.md) for
-parameters and formats.
+Headless execution requires complete inputs and `--yes` (`-y`). The flag skips
+confirmation, not validation. Registry field names are used with `r10n run`:
+
+```bash
+r10n run contacts \
+  --input-json '{"input_file":"/path/to/numbers.txt","output_file":"/path/to/contacts.vcf"}' \
+  --json --yes
+```
+
+See [automation guides](automations/index.md) for parameters and formats.
 
 ## Architecture and development
 
-Go packages: `cmd/r10n`, `internal/cli`, `internal/tui`, `internal/backend`,
-`internal/settings`, `internal/upgrade`, `internal/brand`. Python packages:
-`src/r10n_backend/{__main__.py,registry/,worker.py,settings.py,secrets.py,automations/{design,documents,network,utilities}/}`.
-The native package launcher and standalone binary use the same backend contract.
-
-Developer-only checks from a source checkout:
+Root layout: `package.blood`, `package.lock`, `src/{main,version,brand,events,settings,secrets,deps,registry}.blood`,
+`src/cli/`, `src/tui/`, `src/automations/`, `site/`, `docs/`, `.github/workflows/`,
+`setup.sh`, `Justfile`, `install.sh`.
 
 ```bash
-./setup.sh test
-./setup.sh check
-./setup.sh build
+blood check
+blood test
+blood lint
+blood build r10n.main -o ./r10n
+sh site/build.sh
 ```
 
-`pyproject.toml` is the human-edited package version; use
-`uv run --locked python scripts/release_version.py --check` to verify generated
-release metadata.
+`package.blood` and `src/version.blood` hold the package version (`0.18.0`) and
+must stay in sync.
 
 ## Documentation
 
 - [Get started](get-started/index.md)
 - [Install Binary](get-started/install-binary.md)
-- [Terminal configuration](get-started/terminal-configuration.md)
+- [Run on Terminal](get-started/run-on-terminal.md)
 - [Native terminal UI](get-started/native-shell.md)
+- [Terminal configuration](get-started/terminal-configuration.md)
 - [Automations](automations/index.md)
 
 ## Repository

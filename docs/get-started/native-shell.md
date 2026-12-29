@@ -1,12 +1,9 @@
----
-icon: lucide/terminal
----
-
 # Native terminal UI
 
-The installed command uses a native Go interface built with Charm libraries and
-the existing Python automation worker. Forms, validation, progress, and command
-line execution use one registry contract.
+`r10n` is a single native Blood binary with an integrated terminal UI,
+validated input forms, CLI flag routing, and JSON Lines event streaming. All
+interactive and headless paths share the same registry schema in
+`src/registry.blood`.
 
 ## Navigate and run
 
@@ -14,26 +11,21 @@ Open the searchable automation picker:
 
 ```bash
 r10n
+# or explicitly:
+r10n tui
 ```
 
-Use `/` to open the role-grouped automation tree (**Design**, **Documents**,
-**Network**, **Utilities**). Press Right or Enter on a role to expand its
-automations, Left to collapse, or start typing to search by command, title,
-description, or role (matching roles expand automatically). Press Enter on an
-automation to open its form. For existing files and folders, the picker opens in
-the directory where you ran r10n. Each file input lists only its supported
-formats. Select a folder to browse it, press Left to go to its parent, or press
-`.` to toggle hidden entries. Use **Use this folder** to select the current
-folder, or **Skip this input** when the file is optional. Output fields accept
-new filenames and directories.
+Automations are grouped by role (**Design**, **Documents**, **Network**,
+**Utilities**). Search by automation ID, title, description, or role, then press
+Enter to open its input form.
 
-The sidebar below the r10n logo shows the current step, missing inputs, and
-setup instructions for automations that need a profile or configuration file.
-Use Shift+Tab to return to an earlier step and Escape or Ctrl+C to cancel.
-Review resolved inputs before confirming the run. The terminal then shows
-progress, artifacts, and any errors.
+For file and directory fields, the interactive picker opens at your current
+working directory and filters file inputs by supported extensions. Output fields
+accept new filenames and directories. Every task shows a summary of resolved
+inputs and asks for confirmation before executing.
 
-Run a guided form directly with a task name, or use flags for scripting:
+Run a guided form directly by naming the automation, or pass flags to skip the
+form:
 
 ```bash
 r10n contacts
@@ -41,24 +33,27 @@ r10n contacts --input /path/to/numbers.txt --output /path/to/contacts.vcf --yes
 r10n list --json
 ```
 
-Headless runs must include all required inputs and `--yes`. This skips the
-confirmation prompt, not input validation. To inspect the JSON schema and
-available operations, use `r10n list --json`.
+Headless runs require complete inputs and `--yes` (`-y`). `--yes` skips
+confirmation, not validation. Use `r10n list` for the grouped catalog or
+`r10n list --json` for the machine-readable schema.
 
 ## Accessible prompts and motion
 
-Choose persistent preferences with `r10n setup`, or use one-run overrides:
+Save persistent preferences with `r10n setup`, or override them for one run
+using leading global flags:
 
 ```bash
 r10n --accessible contacts
 r10n --no-motion contacts
 ```
 
-Accessible mode uses linear, screen-reader-friendly prompts, numbered menus
-for selecting files or folders, and static textual progress. Reduced-motion
-mode keeps the interactive layout but removes animated
-spinners. The UI also provides clear key instructions, visible focus, readable
-text statuses, and honors the `NO_COLOR` environment variable.
+- `--accessible` switches to linear, screen-reader-friendly prompts and static
+  text status output.
+- `--no-motion` keeps the standard form layout while disabling animated
+  progress indicators.
+
+Both global flags must appear before the subcommand name. Status output stays
+readable without color.
 
 ## System settings and profiles
 
@@ -67,19 +62,19 @@ r10n config path
 r10n config edit
 r10n configure --template /path/to/template.pdf
 r10n config add-smtp-profile work
+r10n status
 ```
 
-Settings, PDF profiles, and non-secret SMTP profile details live in the
-operating system's per-user config directory. SMTP credentials are stored in
-the platform credential manager. Inputs and outputs remain ordinary paths
-selected by the user; no project-local config tree is created.
+Settings, PDF profiles, and non-secret SMTP profile fields live in the OS
+per-user config directory. SMTP passwords are kept in the OS credential store or
+supplied per process via `R10N_SMTP_<PROFILE>_PASSWORD`. No project-local
+configuration directory is created.
 
-See [Terminal configuration](terminal-configuration.md) for profile editing,
-import/export, output defaults, and secure credentials.
+See [Terminal configuration](terminal-configuration.md) for details.
 
 ## JSON Lines and JSON input
 
-Use the registry's field names in JSON, not flag aliases:
+Use registry field names (not CLI flag aliases) in JSON payloads:
 
 ```bash
 r10n run contacts \
@@ -87,44 +82,39 @@ r10n run contacts \
   --json --yes
 ```
 
-`--input-file PATH` reads a JSON object from a file; `--input-file -` reads
-stdin. JSON output streams `hello`, `started`, `progress`, `log`, `artifact`,
-`completed`, `error`, and `cancelled` events to stdout. Diagnostics stay on
-stderr. Input errors exit 2, execution failures exit 1, and cancellation exits
-130.
+`--input-file PATH` reads a JSON object from a file (up to 8 MiB);
+`--input-file -` reads stdin.
 
-## Download and upgrade
+In `--json` mode, stdout streams protocol v2 JSON Lines events:
 
-The installer verifies the selected release checksum and reports received and
-total megabytes. In-place Unix upgrades use the same byte-based progress and
-validate the complete app bundle before replacing it:
+- `hello`
+- `started`
+- `progress`
+- `log`
+- `artifact`
+- `completed`
+- `error`
+- `cancelled`
 
-```bash
-r10n upgrade --check
-r10n upgrade
-```
+Diagnostics stay on stderr. Exit codes:
 
-`--check` does not install anything. Windows users should download the new
-release executable from GitHub Releases. `uv`/`uvx`-managed installations are
-updated through uv, not by replacing a standalone bundle.
+| Code | Meaning |
+|------|---------|
+| `0` | Success (or interactive cancellation) |
+| `1` | Execution or I/O failure |
+| `2` | CLI usage, missing input, or validation error |
 
 ## Contributor development
 
-These commands are only for maintainers working from a source checkout:
+From a source checkout with Blood `v0.0.26`:
 
 ```bash
-./setup.sh setup
-./setup.sh test
-./setup.sh check
-./setup.sh build
+blood check
+blood test
+blood lint
+blood build r10n.main -o ./r10n
+sh site/build.sh
 ```
 
-Go code lives in `internal/cli`, `internal/tui`, `internal/backend`,
-`internal/settings`, `internal/upgrade`, and `internal/brand`.
-Python code in `src/r10n_backend` defines the automation registry (`registry/`),
-worker, and role-grouped automations (`automations/{design,documents,network,utilities}/`).
-The standalone release packages the worker beside the Go frontend on Unix and
-embeds it in the Windows executable.
-
-See the [contributor guidelines](https://github.com/pruthivithejan/r10n/blob/main/AGENTS.md)
-for build and test instructions.
+See [AGENTS.md](https://github.com/pruthivithejan/r10n/blob/main/AGENTS.md) for
+the full directory layout and repository guidelines.

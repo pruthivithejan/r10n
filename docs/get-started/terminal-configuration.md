@@ -1,12 +1,25 @@
----
-icon: lucide/settings-2
----
-
 # Terminal configuration
 
-Preferences and reusable profiles are stored in one versioned file in your
-operating system's per-user configuration directory. No project-local config
-folder is created.
+Preferences and reusable profiles are stored in a single versioned `config.json`
+file inside your operating system's per-user configuration directory. No
+project-local config folder is created.
+
+## Settings file location
+
+r10n checks these locations in order:
+
+1. `R10N_CONFIG_DIR` (if set and non-empty)
+2. `XDG_CONFIG_HOME/r10n` (if set and non-empty)
+3. `~/Library/Application Support/r10n` on macOS
+4. `~/.config/r10n` on Linux and other POSIX systems
+
+Inspect the exact path without creating any file or directory:
+
+```bash
+r10n config path
+r10n status
+r10n status --json
+```
 
 ## Preferences and accessibility
 
@@ -14,88 +27,102 @@ Open the guided preference form:
 
 ```bash
 r10n setup
+# alias:
+r10n config edit
 ```
 
-It can set the terminal theme, linear accessible prompts, reduced motion, and
-the default output directory. The defaults are also available as command-line
-overrides:
+You can configure:
+
+- **Theme** — `dark` (default), `light`, or `system`
+- **Accessible prompts** — linear, screen-reader-friendly prompts and static status output
+- **Reduced motion** — disables animated progress indicators
+- **Default output directory** — replaces the default `r10n-output` root
+
+Leading global flags override prompt and motion settings for a single run:
 
 ```bash
 r10n --accessible
 r10n --no-motion
 ```
 
-`--accessible` uses plain, linear prompts and static textual progress.
-`--no-motion` keeps the regular form layout but removes animated progress
-indicators. The terminal UI displays key actions and keeps status readable
-without color.
-
-Inspect or edit the settings file:
-
-```bash
-r10n config path
-r10n config edit
-```
-
-`config path` prints the exact file location without creating it. The directory
-and file are created with private permissions when settings are first saved.
-You can edit the JSON directly, or export a non-secret copy with
-`r10n config export /path/to/settings-backup.json`.
-
 ## Output directory
 
-By default, generated output goes under `./r10n-output` relative to the
-directory where you run r10n. Use `r10n setup` to select another default root.
-Individual automation flags can still use any explicit input or output path.
+By default, generated output goes under `./r10n-output` relative to your
+current working directory. Set `output_directory` in `r10n setup` to redirect
+default outputs elsewhere. Explicit `--output` paths always keep the path you
+pass.
 
 ## PDF profiles
 
-Configure a PDF template in the terminal:
+Configure a PDF template interactively:
 
 ```bash
 r10n configure --template /path/to/template.pdf
 ```
 
-The guided form inspects optional recipient data, lets you place fields using
-PDF-point coordinates, previews a sample, and saves the profile to system
-settings. Give the profile a name to store more than one template. Run
-`r10n fill-pdfs --help` to see how to select a named profile and recipient file.
+Optional flags:
+
+- `--recipients`, `-r` — CSV, XLSX, or TXT file for field inspection and preview
+- `--name` — profile name (defaults to `default`)
+- `--output-directory`, `--output-dir` — directory for generated PDFs
+
+The wizard collects coordinates in PDF points (bottom-left origin), font family
+(`Helvetica`, `Times`, `Courier`, or `Futura`), prints an ASCII layout preview,
+and saves the profile into `config.json`.
 
 ## SMTP profiles and credentials
 
-Add an email account from a hidden-password prompt:
+Add an SMTP profile with a hidden password prompt:
 
 ```bash
 r10n config add-smtp-profile work
 ```
 
-Use the terminal form to edit non-secret connection details:
+Edit non-secret connection details (`smtp_server`, `smtp_port`, `email`,
+`subject`, `use_tls`):
 
 ```bash
 r10n config edit-smtp-profile work
 ```
 
-Rotate or remove the credential separately:
+Rotate or remove the stored credential:
 
 ```bash
 r10n config set-secret work
 r10n config delete-secret work
 ```
 
-Passwords are stored in the operating system's credential manager. They are
-not written to the settings JSON, command history, or command-line arguments.
-If no secure credential service is available, r10n refuses to store a password
-in plaintext. For a one-run alternative, provide
-`R10N_SMTP_WORK_PASSWORD` in the process environment; do not put it in a project
-`.env` file.
+Passwords are never written to `config.json`, stdout, or command-line
+arguments. Credential lookup checks:
 
-`r10n config export` never includes passwords. `r10n config import PATH` reviews
-and imports a legacy JSON profile into system settings; any imported SMTP
-password is moved into the credential manager.
+1. Per-process environment variable `R10N_SMTP_<PROFILE>_PASSWORD`
+   (profile name uppercased with non-alphanumeric characters replaced by `_`).
+2. macOS Keychain via `/usr/bin/security` (supports get, set, and delete).
+3. Linux Secret Service via `secret-tool` (supports lookup and delete; to supply
+   a password on Linux or headless hosts, set `R10N_SMTP_<PROFILE>_PASSWORD`).
+
+## Import and export
+
+Export non-secret settings to a **new** file (refuses to overwrite an existing
+file):
+
+```bash
+r10n config export /path/to/settings-backup.json
+```
+
+Import a settings document, PDF profile, or SMTP profile:
+
+```bash
+r10n config import /path/to/profile.json --profile imported
+```
+
+Add `--yes` for noninteractive imports after reviewing the file. If an imported
+SMTP JSON includes a `password` field, r10n moves it to the OS credential store
+instead of writing it into `config.json`.
 
 ## See also
 
 - [Install Binary](install-binary.md)
-- [Native shell](native-shell.md)
-- [Email automation](../automations/email.md)
-- [Fill PDFs automation](../automations/fill-pdfs.md)
+- [Native terminal UI](native-shell.md)
+- [Fill PDFs](../automations/fill-pdfs.md)
+- [Email](../automations/email.md)
