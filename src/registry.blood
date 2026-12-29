@@ -770,16 +770,15 @@ pub fn validate_payload(
                     }
                 }
                 if spec.has_default {
-                    let def_str = if is_output_path_field(spec.name) {
-                        resolve_default_output(spec.default_val, doc)
+                    if is_output_path_field(spec.name) {
+                        parse_field_value(spec, resolve_default_output(spec.default_val, doc))?
                     } else if meta.id == "email" && spec.name == "smtp_profile" && !doc.active_smtp_profile.is_empty() {
-                        doc.active_smtp_profile.clone()
+                        parse_field_value(spec, doc.active_smtp_profile)?
                     } else if meta.id == "fill-pdfs" && spec.name == "config_profile" && !doc.active_pdf_profile.is_empty() {
-                        doc.active_pdf_profile.clone()
+                        parse_field_value(spec, doc.active_pdf_profile)?
                     } else {
-                        spec.default_val.clone()
+                        parse_field_value(spec, spec.default_val)?
                     }
-                    parse_field_value(spec, def_str)?
                 } else {
                     FieldValue.NullVal
                 }

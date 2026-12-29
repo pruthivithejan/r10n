@@ -318,7 +318,7 @@ pub fn update_path_picker(mut s: PathPickerState, msg: PathMsg) -> Option<str> n
 }
 
 /// Draws the path picker list inside `v`.
-pub fn draw_path_picker(s: PathPickerState, mut v: tui.View<PathMsg>) {
+pub fn draw_path_picker<M>(s: PathPickerState, mut v: tui.View<M>, map_msg: (PathMsg) -> M) {
     let th = v.theme()
     let fg = th.text.foreground
     let chrome = th.quiet.foreground
@@ -341,7 +341,7 @@ pub fn draw_path_picker(s: PathPickerState, mut v: tui.View<PathMsg>) {
             let row_fg = if is_sel { focus } else if entry.is_dir { accent } else { fg }
             v.row(width: .Fill) { mut v =>
                 v.text_untrusted("$prefix${entry.label}", foreground: row_fg, bold: is_sel)
-                v.on_click(PathMsg.Choose(i))
+                v.on_click(map_msg(PathMsg.Choose(i)))
             }
         }
         if total == 0 {

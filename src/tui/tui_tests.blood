@@ -192,7 +192,7 @@ test "path picker filters toggles hidden and navigates parent" {
 
         // Draw path picker headlessly.
         let app = tui.TestApp.new<PathMsg>(80u16, 20u16)
-        let _ = app.draw { mut v => draw_path_picker(picker, mut v) }
+        let _ = app.draw { mut v => draw_path_picker(picker, mut v, { m => m }) }
         assert app.contains("recipients.csv")
         assert app.contains("Formats · .csv, .txt")
 

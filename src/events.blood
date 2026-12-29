@@ -13,7 +13,7 @@ pub enum Event {
 }
 
 /// Returns true if `k` matches a credential/secret field name.
-pub fn is_sensitive_key(k: str) -> bool {
+priv fn is_sensitive_key(k: str) -> bool {
     let lower = std.text.ascii_lower_str(k)
     lower.contains("password") ||
     lower.contains("secret") ||
@@ -73,7 +73,7 @@ pub fn safe_text(s: str) -> str {
             i += 1
         }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn is_ascii_alpha(b: u8) -> bool {

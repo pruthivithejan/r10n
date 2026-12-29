@@ -105,42 +105,63 @@ pub fn color_dark_chrome() -> ui.tokens.PackedColor { parse_hex_color(r10n.brand
 
 /// Primary accent color for `p`.
 pub fn palette_accent(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
-    parse_hex_color(r10n.brand.accent(p))
+    match p {
+        .Light => color_light_accent(),
+        .Dark | .System => color_neon(),
+    }
 }
 
 /// Body text color for `p`.
 pub fn palette_fg(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
-    parse_hex_color(r10n.brand.foreground(p))
+    match p {
+        .Light => color_dark_bg(),
+        .Dark | .System => color_light_fg(),
+    }
 }
 
 /// Supporting muted accent color for `p`.
 pub fn palette_muted(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
-    parse_hex_color(r10n.brand.muted(p))
+    match p {
+        .Light => color_light_accent(),
+        .Dark | .System => color_secondary(),
+    }
 }
 
 /// Neutral panel surface color for `p`.
 pub fn palette_panel(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
-    parse_hex_color(r10n.brand.panel(p))
+    match p {
+        .Light => color_light_panel(),
+        .Dark | .System => color_dark_panel(),
+    }
 }
 
 /// Low-emphasis chrome/instruction text color for `p`.
 pub fn palette_chrome(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
-    parse_hex_color(r10n.brand.chrome(p))
+    match p {
+        .Light => color_light_chrome(),
+        .Dark | .System => color_dark_chrome(),
+    }
 }
 
 /// Surface background color for `p`.
 pub fn palette_surface(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
-    parse_hex_color(r10n.brand.surface(p))
+    match p {
+        .Light => color_light_fg(),
+        .Dark | .System => color_dark_bg(),
+    }
 }
 
 /// Text color rendered on top of an accent-filled control for `p`.
 pub fn palette_on_accent(p: r10n.brand.Palette) -> ui.tokens.PackedColor {
-    parse_hex_color(r10n.brand.on_accent(p))
+    match p {
+        .Light => color_light_fg(),
+        .Dark | .System => color_dark_bg(),
+    }
 }
 
 /// Shared high-visibility focus accent (`#007BFF`).
 pub fn palette_focus() -> ui.tokens.PackedColor {
-    parse_hex_color(r10n.brand.focus_accent())
+    color_electric_blue()
 }
 
 /// Converts a `r10n.brand.Palette` to `ui.tokens.Theme`.
@@ -330,10 +351,11 @@ pub fn write_err(s: str) needs { std.sys.Stdio } {
     if s.is_empty() {
         return
     }
-    let _ = try {
+    let _ok = try {
         std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str(s))?
+        true
     } catch {
-        std.sys.IoError { .. } => (),
+        std.sys.IoError { .. } => false,
     }
 }
 
@@ -358,7 +380,7 @@ pub fn LineReader.read_line(mut r: LineReader) -> Option<str> needs { std.sys.St
             let b = view[r.pos]
             r.pos += 1
             if b == 10u8 {
-                let raw = out.to_str() catch { std.Malformed { .. } => "" }
+                let raw = std.text.from_utf8_lossy(out.view_of())
                 return .Some(strip_cr(raw))
             }
             out.push_byte(b)
@@ -372,7 +394,7 @@ pub fn LineReader.read_line(mut r: LineReader) -> Option<str> needs { std.sys.St
         }
         if got == 0 {
             if out.len() > 0 {
-                let raw = out.to_str() catch { std.Malformed { .. } => "" }
+                let raw = std.text.from_utf8_lossy(out.view_of())
                 return .Some(strip_cr(raw))
             }
             return .None
@@ -426,16 +448,16 @@ pub fn pad_cols(s: str, width: u64) -> str {
 
 /// Returns the lowercase extension (including leading `.`) of `path`, or `""`.
 pub fn lower_ext(path: str) -> str {
-    try {
-        let ext = std.path.extension(path)?
-        if ext.is_empty() {
-            ""
-        } else {
-            ".${std.text.ascii_lower_str(ext)}"
-        }
+    let ext_opt: Option<str> = try {
+        .Some(std.path.extension(path)?)
     } catch {
-        std.NotFound { .. } => "",
+        std.NotFound { .. } => .None,
     }
+    let .Some(ext) = ext_opt else { return "" }
+    if ext.is_empty() {
+        return ""
+    }
+    ".${std.text.ascii_lower_str(ext)}"
 }
 
 /// Checks whether a string slice matches a `u32` list element by exact string equality.

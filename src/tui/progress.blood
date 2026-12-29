@@ -26,7 +26,7 @@ pub enum ProgressMsg {
 }
 
 /// Creates a fresh `ProgressState`.
-pub fn new_progress_state(title: str, reduced_motion: bool) -> ProgressState {
+priv fn new_progress_state(title: str, reduced_motion: bool) -> ProgressState {
     ProgressState {
         title: title.clone(),
         status_text: "Starting…",
@@ -54,7 +54,7 @@ priv fn push_rolling_log(mut logs: Vec<str>, msg: str) {
 }
 
 /// Applies one structured `r10n.events.Event` to `s`.
-pub fn apply_event(mut s: ProgressState, ev: r10n.events.Event) {
+priv fn apply_event(mut s: ProgressState, ev: r10n.events.Event) {
     match ev {
         .Hello { .. } => (),
         .Started { .. } => {
@@ -194,7 +194,7 @@ pub fn format_results_table(res: r10n.registry.AutomationResult) -> str {
 
 /// Renders the live execution progress view inside `v`.
 /// Honors `s.reduced_motion` by rendering a static indicator instead of a spinner glyph.
-pub fn draw_progress(s: ProgressState, mut v: tui.View<ProgressMsg>) {
+priv fn draw_progress(s: ProgressState, mut v: tui.View<ProgressMsg>) {
     let th = v.theme()
     let accent = th.accent.foreground
     let fg = th.text.foreground

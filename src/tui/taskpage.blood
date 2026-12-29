@@ -496,29 +496,7 @@ pub fn draw_task_page(s: TaskPageState, mut v: tui.View<TaskMsg>) {
                             }
                         }
                     } else if s.editing_path && s.path_picker is .Some(picker) {
-                        let p_max: u64 = 10
-                        let p_start: u64 = if picker.selected >= p_max { picker.selected + 1 - p_max } else { 0 }
-                        let p_end = if p_start + p_max < picker.entries.len() {
-                            p_start + p_max
-                        } else {
-                            picker.entries.len()
-                        }
-                        v.col(width: .Fill) { mut v =>
-                            v.text_untrusted(sanitize_path_label(picker.current_dir), foreground: chrome, cut: .Left)
-                            for i in p_start..p_end {
-                                let entry = picker.entries[i]
-                                let sel = i == picker.selected
-                                let prefix = if sel { "❯ " } else { "  " }
-                                v.text_untrusted(
-                                    "$prefix${entry.label}",
-                                    foreground: if sel { focus } else if entry.is_dir { accent } else { fg },
-                                    bold: sel,
-                                )
-                            }
-                            if !picker.issue.is_empty() {
-                                v.text_untrusted(picker.issue, foreground: th.danger.foreground)
-                            }
-                        }
+                        draw_path_picker(picker, mut v, { m => TaskMsg.PathAction(m) })
                     } else {
                         let display = if cur_val.is_empty() { "(empty)" } else { sanitize_path_label(cur_val) }
                         let is_placeholder = cur_val.is_empty()
