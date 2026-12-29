@@ -1,22 +1,23 @@
 name: Documentation
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  BLOOD_VERSION: "0.0.26"
+
 on:
   push:
     branches:
       - main
     paths:
       - "docs/**"
-      - "zensical.toml"
-      - "pyproject.toml"
-      - "uv.lock"
+      - "site/**"
       - ".github/workflows/docs.yml"
   pull_request:
     paths:
       - "docs/**"
-      - "zensical.toml"
-      - "pyproject.toml"
-      - "uv.lock"
+      - "site/**"
       - ".github/workflows/docs.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,18 +32,90 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/configure-pages@v5
-        if: github.event_name == 'push'
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+      - uses: actions/checkout@v5
+
+      - name: Install clang linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Cache Blood package cache
+        uses: actions/cache@v4
         with:
-          python-version: "3.12"
-      - uses: astral-sh/setup-uv@v6
-      - run: uv sync --locked
-      - run: uv run --locked zensical build --clean
+          path: ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood v0.0.26
+        shell: bash
+        run: |
+          set -euo pipefail
+          os_name="$(uname -s)"
+          arch_name="$(uname -m)"
+          case "${os_name} ${arch_name}" in
+            "Linux x86_64")
+              asset="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+              ;;
+            "Linux aarch64"|"Linux arm64")
+              asset="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
+              ;;
+            "Darwin arm64")
+              asset="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+              ;;
+            *)
+              echo "Unsupported platform for Blood install: ${os_name} ${arch_name}" >&2
+              exit 1
+              ;;
+          esac
+          base_url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
+          curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+          expected="$(awk -v name="$asset" '$2 == name || $2 == "*"name { print tolower($1); exit }' "${tmp_dir}/SHA256SUMS.txt")"
+          if [ -z "$expected" ]; then
+            echo "Checksum entry for ${asset} not found in SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "${tmp_dir}/${asset}" | awk '{ print tolower($1) }')"
+          else
+            actual="$(shasum -a 256 "${tmp_dir}/${asset}" | awk '{ print tolower($1) }')"
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo "Checksum mismatch for ${asset}: expected ${expected}, got ${actual}" >&2
+            exit 1
+          fi
+          extract_dir="${tmp_dir}/extract"
+          mkdir -p "$extract_dir"
+          tar -xzf "${tmp_dir}/${asset}" -C "$extract_dir"
+          blood_bin="$(find "$extract_dir" -type f -name blood | head -n 1)"
+          if [ -z "$blood_bin" ]; then
+            echo "Could not locate blood binary inside ${asset}" >&2
+            exit 1
+          fi
+          blood_src_dir="$(dirname "$blood_bin")"
+          install_dir="${HOME}/.local/blood"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          cp -R "${blood_src_dir}/." "$install_dir/"
+          chmod 755 "${install_dir}/blood"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "${install_dir}/blood" --version
+
+      - name: Build documentation site
+        env:
+          BASE_PATH: /r10n
+        run: sh site/build.sh
+
       - uses: actions/upload-pages-artifact@v3
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
-          path: site
+          path: site/dist
+
       - uses: actions/deploy-pages@v4
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: deployment

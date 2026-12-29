@@ -5,9 +5,13 @@ env:
 
 on:
   push:
-    branches: [main]
-    paths: [pyproject.toml]
-    tags: ["v*"]
+    branches:
+      - main
+    paths:
+      - "package.blood"
+      - "src/version.blood"
+    tags:
+      - "v*"
   workflow_dispatch:
   workflow_call:
 
@@ -31,48 +35,76 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.11"
-      - name: Validate versions and detect actual version bump
+
+      - name: Validate versions and detect strict SemVer bump
         id: version
         env:
           BEFORE: ${{ github.event.before }}
-        shell: python
+        shell: python3 {0}
         run: |
           import os
+          import re
           import subprocess
-          import sys
-          import tomllib
           from pathlib import Path
 
-          sys.path.insert(0, str(Path.cwd()))
-          from scripts.build_native import declared_version
+          def parse_package_version(text: str) -> str:
+              m = re.search(r'(?m)^\s*version:\s*"([^"]+)"', text)
+              if not m:
+                  raise SystemExit("Missing version: \"...\" in package.blood")
+              return m.group(1)
 
-          version = declared_version(Path.cwd())
+          def parse_src_version(text: str) -> str:
+              m = re.search(r'(?m)^\s*(?:pub\s+)?const\s+VERSION:\s*str\s*=\s*"([^"]+)"', text)
+              if not m:
+                  raise SystemExit("Missing VERSION: str = \"...\" in src/version.blood")
+              return m.group(1)
+
+          def parse_semver(value: str) -> tuple[int, int, int]:
+              if not re.fullmatch(r"\d+\.\d+\.\d+", value):
+                  raise SystemExit(f"Unsupported release version (expected X.Y.Z): {value}")
+              major, minor, patch = value.split(".")
+              return (int(major), int(minor), int(patch))
+
+          pkg_version = parse_package_version(Path("package.blood").read_text(encoding="utf-8"))
+          src_version = parse_src_version(Path("src/version.blood").read_text(encoding="utf-8"))
+          if pkg_version != src_version:
+              raise SystemExit(
+                  f"Version mismatch: package.blood={pkg_version} src/version.blood={src_version}"
+              )
+
+          version = pkg_version
+          new_semver = parse_semver(version)
           tag = f"v{version}"
           commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           ref = os.environ["GITHUB_REF"]
           publish = True
+
           if ref.startswith("refs/tags/"):
               if os.environ["GITHUB_REF_NAME"] != tag:
-                  raise SystemExit(f"Tag does not match declared version {version}")
+                  raise SystemExit(f"Tag {os.environ['GITHUB_REF_NAME']} does not match declared version {version}")
           elif os.environ["GITHUB_EVENT_NAME"] == "push":
-              before = os.environ["BEFORE"]
+              before = os.environ.get("BEFORE", "")
               if before and set(before) != {"0"}:
-                  previous = subprocess.check_output(
-                      ["git", "show", f"{before}:pyproject.toml"], text=True
+                  prev_pkg = subprocess.run(
+                      ["git", "show", f"{before}:package.blood"],
+                      capture_output=True,
+                      text=True,
                   )
-                  old = str(tomllib.loads(previous)["project"]["version"])
-                  publish = old != version
-                  if publish and tuple(map(int, version.split("."))) <= tuple(map(int, old.split("."))):
-                      raise SystemExit(f"Release version must increase: {old} -> {version}")
+                  if prev_pkg.returncode == 0:
+                      old = parse_package_version(prev_pkg.stdout)
+                      old_semver = parse_semver(old)
+                      publish = old != version
+                      if publish and new_semver <= old_semver:
+                          raise SystemExit(f"Release version must increase: {old} -> {version}")
+
           existing = subprocess.run(
               ["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
-              capture_output=True, text=True
+              capture_output=True,
+              text=True,
           )
           if publish and existing.returncode == 0 and existing.stdout.strip() != commit:
               raise SystemExit(f"{tag} already points at a different commit; refusing to overwrite")
+
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
               output.write(f"publish={str(publish).lower()}\ntag={tag}\ncommit={commit}\n")
 

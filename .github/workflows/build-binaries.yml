@@ -2,6 +2,7 @@ name: Build Binaries
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  BLOOD_VERSION: "0.0.26"
 
 on:
   workflow_call:
@@ -10,19 +11,15 @@ on:
         description: Exact commit to build
         type: string
         required: true
+  push:
+    branches:
+      - main
   pull_request:
     paths:
-      - "go.mod"
-      - "go.sum"
-      - "**/*.go"
+      - "package.blood"
+      - "package.lock"
       - "src/**"
-      - "tests/**"
-      - "scripts/build_native.py"
-      - "scripts/check.py"
-      - "lefthook.yml"
       - "setup.sh"
-      - "pyproject.toml"
-      - "uv.lock"
       - "install.sh"
       - ".github/workflows/**"
   workflow_dispatch:
@@ -36,33 +33,96 @@ permissions:
 
 jobs:
   test:
-    name: Python ${{ matrix.python }} compatibility
+    name: Blood check, test, and lint
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python }}
-      - uses: astral-sh/setup-uv@v6
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-      - name: Install runtime and test dependencies
-        run: uv sync --locked
-      - name: Install ffmpeg for video tests
+
+      - name: Install system toolchain and runtime tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
-      - name: Check Python lock, formatting, lint, types, versions and tests
-        run: uv run --locked python scripts/check.py python
-      - name: Check Go formatting, modules, vet and tests
-        run: uv run --locked python scripts/check.py go
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            ffmpeg \
+            webp \
+            poppler-utils \
+            libharfbuzz-bin
+
+      - name: Cache Blood package cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood v0.0.26
+        shell: bash
+        run: |
+          set -euo pipefail
+          os_name="$(uname -s)"
+          arch_name="$(uname -m)"
+          case "${os_name} ${arch_name}" in
+            "Linux x86_64")
+              asset="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+              ;;
+            "Linux aarch64"|"Linux arm64")
+              asset="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
+              ;;
+            "Darwin arm64")
+              asset="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+              ;;
+            *)
+              echo "Unsupported platform for Blood install: ${os_name} ${arch_name}" >&2
+              exit 1
+              ;;
+          esac
+          base_url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
+          curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+          expected="$(awk -v name="$asset" '$2 == name || $2 == "*"name { print tolower($1); exit }' "${tmp_dir}/SHA256SUMS.txt")"
+          if [ -z "$expected" ]; then
+            echo "Checksum entry for ${asset} not found in SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "${tmp_dir}/${asset}" | awk '{ print tolower($1) }')"
+          else
+            actual="$(shasum -a 256 "${tmp_dir}/${asset}" | awk '{ print tolower($1) }')"
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo "Checksum mismatch for ${asset}: expected ${expected}, got ${actual}" >&2
+            exit 1
+          fi
+          extract_dir="${tmp_dir}/extract"
+          mkdir -p "$extract_dir"
+          tar -xzf "${tmp_dir}/${asset}" -C "$extract_dir"
+          blood_bin="$(find "$extract_dir" -type f -name blood | head -n 1)"
+          if [ -z "$blood_bin" ]; then
+            echo "Could not locate blood binary inside ${asset}" >&2
+            exit 1
+          fi
+          blood_src_dir="$(dirname "$blood_bin")"
+          install_dir="${HOME}/.local/blood"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          cp -R "${blood_src_dir}/." "$install_dir/"
+          chmod 755 "${install_dir}/blood"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "${install_dir}/blood" --version
+
+      - name: Verify version, packages, check, test, and lint
+        run: |
+          set -euo pipefail
+          ./setup.sh version
+          blood pkg fetch --frozen
+          blood check
+          blood test
+          blood lint
 
   build:
     name: ${{ matrix.asset }}
@@ -76,38 +136,88 @@ jobs:
             asset: r10n-linux-x86_64.tar.gz
           - os: macos-15
             asset: r10n-macos-arm64.tar.gz
-          - os: windows-latest
-            asset: r10n-windows-x86_64.exe
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.ref || github.sha }}
-      - uses: actions/setup-python@v6
+
+      - name: Install clang linker (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Cache Blood package cache
+        uses: actions/cache@v4
         with:
-          python-version: "3.11"
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
-      - uses: astral-sh/setup-uv@v6
-      - name: Install locked development dependencies
-        run: uv sync --locked
-      - name: Check Go formatting, modules, vet and tests
-        run: uv run --locked python scripts/check.py go
-      - name: Compile native executable
-        run: go build -trimpath -ldflags="-s -w" -o dist/compile-check ./cmd/r10n
-      - name: Test native bridge, packaging and launcher
-        run: uv run --locked pytest -o addopts="" tests/test_backend.py tests/test_build_native.py tests/test_launcher.py tests/test_native_integration.py
-      - name: Isolate frozen runtime from developer dependencies
-        run: uv sync --locked --no-dev --group build
-      - name: Build and smoke test contacts, images and PDF outside checkout
-        run: uv run --locked --no-dev --group build python scripts/build_native.py
-      - name: Upload size and duplicate report
-        uses: actions/upload-artifact@v5
-        with:
-          name: size-report-${{ matrix.os }}
-          path: dist/*.size.json
-          if-no-files-found: error
+          path: ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood v0.0.26
+        shell: bash
+        run: |
+          set -euo pipefail
+          os_name="$(uname -s)"
+          arch_name="$(uname -m)"
+          case "${os_name} ${arch_name}" in
+            "Linux x86_64")
+              asset="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+              ;;
+            "Linux aarch64"|"Linux arm64")
+              asset="blood-${BLOOD_VERSION}-linux-arm64.tar.gz"
+              ;;
+            "Darwin arm64")
+              asset="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+              ;;
+            *)
+              echo "Unsupported platform for Blood install: ${os_name} ${arch_name}" >&2
+              exit 1
+              ;;
+          esac
+          base_url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${asset}" -o "${tmp_dir}/${asset}"
+          curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+          expected="$(awk -v name="$asset" '$2 == name || $2 == "*"name { print tolower($1); exit }' "${tmp_dir}/SHA256SUMS.txt")"
+          if [ -z "$expected" ]; then
+            echo "Checksum entry for ${asset} not found in SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "${tmp_dir}/${asset}" | awk '{ print tolower($1) }')"
+          else
+            actual="$(shasum -a 256 "${tmp_dir}/${asset}" | awk '{ print tolower($1) }')"
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo "Checksum mismatch for ${asset}: expected ${expected}, got ${actual}" >&2
+            exit 1
+          fi
+          extract_dir="${tmp_dir}/extract"
+          mkdir -p "$extract_dir"
+          tar -xzf "${tmp_dir}/${asset}" -C "$extract_dir"
+          blood_bin="$(find "$extract_dir" -type f -name blood | head -n 1)"
+          if [ -z "$blood_bin" ]; then
+            echo "Could not locate blood binary inside ${asset}" >&2
+            exit 1
+          fi
+          blood_src_dir="$(dirname "$blood_bin")"
+          install_dir="${HOME}/.local/blood"
+          rm -rf "$install_dir"
+          mkdir -p "$install_dir"
+          cp -R "${blood_src_dir}/." "$install_dir/"
+          chmod 755 "${install_dir}/blood"
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "${install_dir}/blood" --version
+
+      - name: Fetch locked dependencies and build release archive
+        run: |
+          set -euo pipefail
+          blood pkg fetch --frozen
+          ./setup.sh build
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v5
         with:
