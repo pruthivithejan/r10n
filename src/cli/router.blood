@@ -1,0 +1,637 @@
+namespace r10n.cli
+
+/// Maximum allowed input JSON size (8 MiB), matching old/internal/cli/cli.go.
+pub const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let _ok = try {
+        std.sys.Stdio.write_out_or_broken_pipe(text)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn is_interactive() -> bool needs { std.sys.Stdio } {
+    r10n.tui.is_interactive()
+}
+
+/// Parses a JSON object into a raw `Map<str, FieldValue>` according to `meta`.
+/// Rejects non-objects, trailing tokens, and unknown field keys.
+pub fn decode_payload_json(
+    meta: r10n.registry.AutomationMeta,
+    raw: str,
+) -> Map<str, r10n.registry.FieldValue> fails { CliError } {
+    if raw.len() > MAX_INPUT_BYTES {
+        fail CliError { message: "input JSON exceeds 8 MiB" }
+    }
+    let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return payload
+    }
+    let raw_bytes = std.bytes.of_str(trimmed)
+    try {
+        let stream = std.json.Cursor.new(raw_bytes)
+        let cur = match stream.next_doc()? {
+            .Some(d) => d,
+            .None => fail CliError { message: "input must be a valid JSON object" },
+        }
+        // Reject trailing tokens after the single JSON object.
+        if stream.next_doc()? is .Some(_) {
+            fail CliError { message: "input must contain exactly one JSON object" }
+        }
+        if cur.kind()? != .Object {
+            fail CliError { message: "input must be a valid JSON object" }
+        }
+        while cur.next_field()? is .Some(entry) {
+            let key = entry.key_str()?
+            let spec = match r10n.registry.find_field(meta, key) {
+                .Some(s) => s,
+                .None => fail CliError { message: "unknown input field: $key" },
+            }
+            let val: r10n.registry.FieldValue = match entry.value.kind()? {
+                .Null => .NullVal,
+                .Bool => .BoolVal(entry.value.as_bool()?),
+                .Str => .StrVal(entry.value.as_str()?),
+                .Number => {
+                    if spec.kind == .Int {
+                        .IntVal(entry.value.as_i64()?)
+                    } else {
+                        .FloatVal(entry.value.as_f64()?)
+                    }
+                },
+                _ => fail CliError { message: "$key: expected scalar value" },
+            }
+            payload.insert(key, val)
+        }
+    } catch {
+        CliError { message, code } => fail CliError { message, code },
+        std.json.Bad { .. } => fail CliError { message: "input must be a valid JSON object" },
+    }
+    payload
+}
+
+priv fn read_stdin_bounded() -> str needs { std.sys.Stdio } fails { CliError } {
+    let bytes = try {
+        std.sys.Stdio.read_all_bytes(MAX_INPUT_BYTES + 1)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError { message: "failed to read input from stdin" },
+    }
+    if bytes.len() > MAX_INPUT_BYTES {
+        fail CliError { message: "input JSON exceeds 8 MiB" }
+    }
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail CliError { message: "input JSON is not valid UTF-8" },
+    }
+}
+
+priv fn read_input_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if path == "-" {
+        return read_stdin_bounded()?
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_INPUT_BYTES + 1)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail CliError { message: "cannot read input file: $p" },
+    }
+    if bytes.len() > MAX_INPUT_BYTES {
+        fail CliError { message: "input JSON exceeds 8 MiB" }
+    }
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail CliError { message: "input JSON is not valid UTF-8" },
+    }
+}
+
+/// Dispatches a validated automation payload to its concrete Blood implementation.
+pub fn dispatch_automation(
+    id: str,
+    payload: Map<str, r10n.registry.FieldValue>,
+    doc: r10n.settings.Document,
+) -> r10n.registry.AutomationResult needs {
+    r10n.events.EventSink,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    http.Client,
+    r10n.secrets.SecretStore,
+    r10n.automations.email.SmtpTransport,
+    r10n.automations.video.VideoEncoder,
+    r10n.automations.sinhala_font.Shaper,
+} fails { CliError } {
+    try {
+        match id {
+            "contacts" => r10n.automations.contacts.run(payload)?,
+            "images" => r10n.automations.images.run(payload)?,
+            "website-images" => r10n.automations.website_images.run(payload)?,
+            "video" => r10n.automations.video.run(payload)?,
+            "fill-pdfs" => r10n.automations.fill_pdfs.run(payload, doc)?,
+            "email" => r10n.automations.email.run(payload, doc)?,
+            "sinhala-font" => r10n.automations.sinhala_font.run(payload)?,
+            _ => {
+                let msg = "unknown automation: $id"
+                r10n.events.EventSink.emit(.Error { kind: "input", error: msg.clone() })
+                fail CliError { message: msg, code: 2u8 }
+            },
+        }
+    } catch {
+        CliError { message, code } => fail CliError { message, code },
+        r10n.registry.ValidationError { message } => {
+            r10n.events.EventSink.emit(.Error { kind: "input", error: message.clone() })
+            fail CliError { message, code: 2u8 }
+        },
+        std.sys.IoError { path, kind } => {
+            let msg = "I/O error on $path: $kind"
+            r10n.events.EventSink.emit(.Error { kind: "execution", error: msg.clone() })
+            fail CliError { message: msg, code: 1u8 }
+        },
+        r10n.automations.video.VideoError { message } => {
+            r10n.events.EventSink.emit(.Error { kind: "execution", error: message.clone() })
+            fail CliError { message, code: 1u8 }
+        },
+        r10n.automations.fill_pdfs.PdfError { message } => {
+            r10n.events.EventSink.emit(.Error { kind: "execution", error: message.clone() })
+            fail CliError { message, code: 1u8 }
+        },
+        r10n.automations.email.SmtpError { message } => {
+            r10n.events.EventSink.emit(.Error { kind: "execution", error: message.clone() })
+            fail CliError { message, code: 1u8 }
+        },
+        r10n.automations.sinhala_font.FontError { message } => {
+            r10n.events.EventSink.emit(.Error { kind: "execution", error: message.clone() })
+            fail CliError { message, code: 1u8 }
+        },
+        r10n.automations.sinhala_font.ShaperError { message } => {
+            r10n.events.EventSink.emit(.Error { kind: "execution", error: message.clone() })
+            fail CliError { message, code: 1u8 }
+        },
+    }
+}
+
+priv fn execute_automation(
+    meta: r10n.registry.AutomationMeta,
+    raw_payload: Map<str, r10n.registry.FieldValue>,
+    doc: r10n.settings.Document,
+    json_mode: bool,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    http.Client,
+    r10n.secrets.SecretStore,
+    r10n.automations.email.SmtpTransport,
+    r10n.automations.video.VideoEncoder,
+    r10n.automations.sinhala_font.Shaper,
+} {
+    if json_mode {
+        provide { r10n.events.EventSink.JsonLines } {
+            execute_with_sink(meta, raw_payload, doc, true)
+        }
+    } else {
+        provide { r10n.events.EventSink.Text } {
+            execute_with_sink(meta, raw_payload, doc, false)
+        }
+    }
+}
+
+priv fn execute_with_sink(
+    meta: r10n.registry.AutomationMeta,
+    raw_payload: Map<str, r10n.registry.FieldValue>,
+    doc: r10n.settings.Document,
+    json_mode: bool,
+) -> u8 needs {
+    r10n.events.EventSink,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    http.Client,
+    r10n.secrets.SecretStore,
+    r10n.automations.email.SmtpTransport,
+    r10n.automations.video.VideoEncoder,
+    r10n.automations.sinhala_font.Shaper,
+} {
+    r10n.events.EventSink.emit(.Hello { protocol: r10n.version.PROTOCOL_VERSION })
+    let validated = try {
+        r10n.registry.validate_payload(meta, raw_payload, doc)?
+    } catch {
+        r10n.registry.ValidationError { message } => {
+            r10n.events.EventSink.emit(.Error { kind: "input", error: message })
+            return 2u8
+        },
+    }
+    let input_fields: Vec<str> = []
+    raw_payload.for_each { k, _v => input_fields.push(k.clone()) }
+    input_fields.sort()
+    r10n.events.EventSink.emit(.Started {
+        protocol: r10n.version.PROTOCOL_VERSION,
+        automation: meta.id.clone(),
+        input_fields,
+    })
+    let result = try {
+        dispatch_automation(meta.id, validated, doc)?
+    } catch {
+        CliError { code, .. } => return code,
+    }
+    r10n.events.EventSink.emit(.Completed {
+        automation: meta.id.clone(),
+        success: result.success,
+        status: result.status.clone(),
+        summary_json: result.raw_json.clone(),
+    })
+    if !json_mode && result.summary.len() > 0u64 {
+        write_stdout("${r10n.tui.format_results_table(result)}\n")
+    }
+    let _ = try { r10n.settings.record_recent(meta.id)?; true } catch {
+        r10n.settings.SettingsError { .. } => false,
+        std.sys.IoError { .. } => false,
+    }
+    if result.success { 0u8 } else { 1u8 }
+}
+
+priv fn load_doc_or_err() -> Result<r10n.settings.Document, u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        Result.Ok(r10n.settings.load()?)
+    } catch {
+        r10n.settings.SettingsError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            Result.Err(1u8)
+        },
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("error: cannot load settings at $p")
+            Result.Err(1u8)
+        },
+    }
+}
+
+priv fn run_subcommand_run(
+    args: Vec<str>,
+    prefs_override: (bool, bool),
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    http.Client,
+    r10n.secrets.SecretStore,
+    r10n.automations.email.SmtpTransport,
+    r10n.automations.video.VideoEncoder,
+    r10n.automations.sinhala_font.Shaper,
+} {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("usage: r10n run <automation> [--input-json <object> | --input-file <path>] [--json] [--yes]")
+        return 2u8
+    }
+    if args[0] == "--help" || args[0] == "-h" {
+        write_stdout(help_text())
+        return 0u8
+    }
+    let id = args[0]
+    let inline = ""
+    let has_inline = false
+    let file_path = ""
+    let has_file = false
+    let json_mode = false
+    let yes = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            write_stdout(help_text())
+            return 0u8
+        } else if a == "--input-json" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: --input-json requires a JSON object")
+                return 2u8
+            }
+            inline = args[i].clone()
+            has_inline = true
+        } else if a.starts_with("--input-json=") {
+            inline = a[13..a.len()].clone()
+            has_inline = true
+        } else if a == "--input-file" {
+            i += 1
+            if i >= args.len() {
+                std.sys.Stdio.eprintln("error: --input-file requires a path")
+                return 2u8
+            }
+            file_path = args[i].clone()
+            has_file = true
+        } else if a.starts_with("--input-file=") {
+            file_path = a[13..a.len()].clone()
+            has_file = true
+        } else if a == "--json" {
+            json_mode = true
+        } else if a == "--yes" || a == "-y" {
+            yes = true
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected argument: $a")
+            return 2u8
+        }
+        i += 1
+    }
+    if has_inline && has_file {
+        std.sys.Stdio.eprintln("error: use either --input-json or --input-file, not both")
+        return 2u8
+    }
+    if !yes && !is_interactive() {
+        std.sys.Stdio.eprintln("error: noninteractive execution requires --yes after reviewing inputs")
+        return 2u8
+    }
+    let meta = match r10n.registry.find_automation(id) {
+        .Some(m) => m,
+        .None => {
+            std.sys.Stdio.eprintln("error: unknown automation: $id")
+            return 2u8
+        },
+    }
+    let raw_text = try {
+        if has_file {
+            read_input_file(file_path)?
+        } else if has_inline {
+            inline
+        } else {
+            "{}"
+        }
+    } catch {
+        CliError { message, code } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return code
+        },
+    }
+    let raw_payload = try {
+        decode_payload_json(meta, raw_text)?
+    } catch {
+        CliError { message, code } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return code
+        },
+    }
+    let doc = match load_doc_or_err() {
+        .Ok(d) => d,
+        .Err(code) => return code,
+    }
+    if !yes {
+        let prefs = r10n.tui.resolve_prefs(doc, prefs_override.0, prefs_override.1)
+        let validated = try {
+            r10n.registry.validate_payload(meta, raw_payload.clone(), doc)?
+        } catch {
+            r10n.registry.ValidationError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                return 2u8
+            },
+        }
+        if !r10n.tui.confirm_review(meta, validated, prefs) {
+            std.sys.Stdio.eprintln("Cancelled.")
+            return 0u8
+        }
+    }
+    execute_automation(meta, raw_payload, doc, json_mode)
+}
+
+priv fn run_interactive_task(
+    meta: r10n.registry.AutomationMeta,
+    doc: r10n.settings.Document,
+    prefs: r10n.tui.Prefs,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    http.Client,
+    r10n.secrets.SecretStore,
+    r10n.automations.email.SmtpTransport,
+    r10n.automations.video.VideoEncoder,
+    r10n.automations.sinhala_font.Shaper,
+} {
+    let payload = match r10n.tui.collect_inputs(meta.clone(), doc.clone(), prefs) {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("Cancelled.")
+            return 0u8
+        },
+    }
+    let validated = try {
+        r10n.registry.validate_payload(meta.clone(), payload.clone(), doc.clone())?
+    } catch {
+        r10n.registry.ValidationError { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            return 2u8
+        },
+    }
+    if !r10n.tui.confirm_review(meta.clone(), validated, prefs) {
+        std.sys.Stdio.eprintln("Cancelled.")
+        return 0u8
+    }
+    execute_automation(meta, payload, doc, false)
+}
+
+/// Main CLI router for r10n.
+pub fn run(
+    raw_args: Vec<str>,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Tty,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    http.Client,
+    r10n.secrets.SecretStore,
+    r10n.automations.email.SmtpTransport,
+    r10n.automations.video.VideoEncoder,
+    r10n.automations.sinhala_font.Shaper,
+} {
+    let globals = extract_global_flags(raw_args)
+    let args = globals.rest
+
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "-v") {
+        write_stdout("r10n, version ${r10n.version.VERSION}\n")
+        return 0u8
+    }
+    if args.len() == 0 && !is_interactive() {
+        write_stdout(help_text())
+        return 0u8
+    }
+    if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("error: unexpected arguments")
+            return 2u8
+        }
+        write_stdout(help_text())
+        return 0u8
+    }
+    if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
+        if is_known_task(args[0]) {
+            write_stdout(task_help_text(args[0]))
+            return 0u8
+        }
+        if args[0] == "configure" {
+            write_stdout(configure_help_text())
+            return 0u8
+        }
+        match args[0] {
+            "run" | "list" | "tui" | "setup" | "config" | "status" => {
+                write_stdout(help_text())
+                return 0u8
+            },
+            _ => (),
+        }
+    }
+
+    if args.len() == 0 || (args.len() == 1 && args[0] == "tui") {
+        if !is_interactive() {
+            std.sys.Stdio.eprintln("error: native forms require a terminal")
+            return 2u8
+        }
+        let doc = match load_doc_or_err() {
+            .Ok(d) => d,
+            .Err(code) => return code,
+        }
+        let prefs = r10n.tui.resolve_prefs(doc, globals.accessible, globals.reduced_motion)
+        let catalog = r10n.registry.list_automations()
+        let chosen = match r10n.tui.run_picker(catalog, doc.clone(), prefs) {
+            .Some(id) => id,
+            .None => {
+                std.sys.Stdio.eprintln(r10n.tui.exit_banner(prefs))
+                return 0u8
+            },
+        }
+        let meta = match r10n.registry.find_automation(chosen) {
+            .Some(m) => m,
+            .None => {
+                std.sys.Stdio.eprintln("error: unknown automation: $chosen")
+                return 2u8
+            },
+        }
+        return run_interactive_task(meta, doc, prefs)
+    }
+
+    let cmd = args[0]
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+
+    match cmd {
+        "tui" => {
+            std.sys.Stdio.eprintln("usage: r10n tui")
+            2u8
+        },
+        "status" => {
+            if rest.len() > 1 || (rest.len() == 1 && rest[0] != "--json") {
+                std.sys.Stdio.eprintln("usage: r10n status [--json]")
+                return 2u8
+            }
+            run_status(rest.len() == 1)
+        },
+        "list" => {
+            if rest.len() > 1 || (rest.len() == 1 && rest[0] != "--json") {
+                std.sys.Stdio.eprintln("usage: r10n list [--json]")
+                return 2u8
+            }
+            if rest.len() == 1 {
+                let doc = match load_doc_or_err() {
+                    .Ok(d) => d,
+                    .Err(code) => return code,
+                }
+                write_stdout("${r10n.registry.catalog_json(doc)}\n")
+            } else {
+                write_stdout(r10n.registry.format_grouped_catalog())
+            }
+            0u8
+        },
+        "run" => run_subcommand_run(rest, (globals.accessible, globals.reduced_motion)),
+        "setup" => run_setup_interactive(),
+        "config" => run_config(rest),
+        "configure" => run_configure(rest),
+        "init" => {
+            std.sys.Stdio.eprintln("error: r10n init is no longer supported; use `r10n setup` to edit per-user preferences")
+            2u8
+        },
+        _ => {
+            if !is_known_task(cmd) {
+                std.sys.Stdio.eprintln("error: unknown command or unsupported flag aliases: $cmd; use r10n run <automation> for registry-defined tasks")
+                return 2u8
+            }
+            if rest.len() == 0 {
+                if !is_interactive() {
+                    std.sys.Stdio.eprintln("error: native forms require a terminal; supply command flags and --yes or use run --input-json")
+                    return 2u8
+                }
+                let doc = match load_doc_or_err() {
+                    .Ok(d) => d,
+                    .Err(code) => return code,
+                }
+                let prefs = r10n.tui.resolve_prefs(doc, globals.accessible, globals.reduced_motion)
+                let meta = match r10n.registry.find_automation(cmd) {
+                    .Some(m) => m,
+                    .None => {
+                        std.sys.Stdio.eprintln("error: unknown automation: $cmd")
+                        return 2u8
+                    },
+                }
+                return run_interactive_task(meta, doc, prefs)
+            }
+            let flags = try {
+                parse_task_flags(cmd, rest)?
+            } catch {
+                CliError { message, code } => {
+                    std.sys.Stdio.eprintln("error: $message")
+                    return code
+                },
+            }
+            if flags.help {
+                write_stdout(task_help_text(cmd))
+                return 0u8
+            }
+            if !flags.yes && !is_interactive() {
+                std.sys.Stdio.eprintln("error: noninteractive execution requires --yes after reviewing inputs")
+                return 2u8
+            }
+            let meta = match r10n.registry.find_automation(cmd) {
+                .Some(m) => m,
+                .None => {
+                    std.sys.Stdio.eprintln("error: unknown automation: $cmd")
+                    return 2u8
+                },
+            }
+            let payload = try {
+                task_flags_to_payload(cmd, flags)?
+            } catch {
+                CliError { message, code } => {
+                    std.sys.Stdio.eprintln("error: $message")
+                    return code
+                },
+            }
+            let doc = match load_doc_or_err() {
+                .Ok(d) => d,
+                .Err(code) => return code,
+            }
+            if !flags.yes {
+                let prefs = r10n.tui.resolve_prefs(doc, globals.accessible, globals.reduced_motion)
+                let validated = try {
+                    r10n.registry.validate_payload(meta, payload.clone(), doc)?
+                } catch {
+                    r10n.registry.ValidationError { message } => {
+                        std.sys.Stdio.eprintln("error: $message")
+                        return 2u8
+                    },
+                }
+                if !r10n.tui.confirm_review(meta, validated, prefs) {
+                    std.sys.Stdio.eprintln("Cancelled.")
+                    return 0u8
+                }
+            }
+            execute_automation(meta, payload, doc, flags.json)
+        },
+    }
+}

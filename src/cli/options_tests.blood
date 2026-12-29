@@ -1,0 +1,167 @@
+namespace r10n.cli
+
+test "extract_global_flags strips leading flags only" {
+    let g = extract_global_flags(["--accessible", "--no-motion", "status", "--json"])
+    assert g.accessible
+    assert g.reduced_motion
+    assert g.rest.len() == 2
+    assert g.rest[0] == "status"
+    assert g.rest[1] == "--json"
+}
+
+test "parse_task_flags supports short long equals and bool toggles" {
+    let f = parse_task_flags("images", ["-i", "/in", "--output=/out", "-q=90", "--preserve-names=false", "--yes", "--json"])?
+    assert f.yes
+    assert f.json
+    assert !f.help
+    assert (f.values.lookup("input_directory") ?? "") == "/in"
+    assert (f.values.lookup("output_directory") ?? "") == "/out"
+    assert (f.values.lookup("quality") ?? "") == "90"
+    assert (f.values.lookup("preserve_filenames") ?? "") == "false"
+}
+
+test "parse_task_flags coerces website-images jpeg to jpg" {
+    let f = parse_task_flags("website-images", ["--url", "https://example.com", "-f", "jpeg"])?
+    assert (f.values.lookup("output_format") ?? "") == "jpg"
+}
+
+test "parse_task_flags rejects unknown conflicting and positional args" {
+    let r1 = try parse_task_flags("images", ["--unknown", "1"])
+    assert r1.is_err()
+
+    let r2 = try parse_task_flags("images", ["-q", "80", "--quality", "90"])
+    assert r2.is_err()
+
+    let r3 = try parse_task_flags("images", ["positional"])
+    assert r3.is_err()
+
+    let r4 = try parse_task_flags("images", ["--input"])
+    assert r4.is_err()
+}
+
+test "router version status and list json" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Tty.Live,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        r10n.secrets.SecretStore.Empty,
+        r10n.automations.email.SmtpTransport.Mock,
+        r10n.automations.video.VideoEncoder.Mock,
+        r10n.automations.sinhala_font.Shaper.Stub,
+    } {
+        std.sys.Env.Test.set("R10N_CONFIG_DIR", "/cfg/r10n")
+        assert run(["--version"]) == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "r10n, version 0.18.0\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["status", "--json"]) == 0u8
+        let status_out = std.sys.Stdio.Capture.stdout_text()?
+        assert status_out.contains("\"settings_saved\":false")
+        assert status_out.contains("\"secure_secret_values\":false")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["list", "--json"]) == 0u8
+        let list_out = std.sys.Stdio.Capture.stdout_text()?
+        assert list_out.contains("\"protocol\":2")
+        assert list_out.contains("\"sinhala-font\"")
+    }
+}
+
+test "router enforces noninteractive --yes and rejects unknown tasks" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Tty.Live,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        r10n.secrets.SecretStore.Empty,
+        r10n.automations.email.SmtpTransport.Mock,
+        r10n.automations.video.VideoEncoder.Mock,
+        r10n.automations.sinhala_font.Shaper.Stub,
+    } {
+        assert run(["images", "-i", "/photos"]) == 2u8
+        assert run(["run", "images", "--input-json", "{\"input_directory\":\"/photos\"}"]) == 2u8
+        assert run(["bogus", "--flag", "1"]) == 2u8
+    }
+}
+
+test "router run contacts end-to-end emits protocol v2 events" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Tty.Live,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        r10n.secrets.SecretStore.Empty,
+        r10n.automations.email.SmtpTransport.Mock,
+        r10n.automations.video.VideoEncoder.Mock,
+        r10n.automations.sinhala_font.Shaper.Stub,
+    } {
+        std.sys.Env.Test.set("R10N_CONFIG_DIR", "/cfg/r10n")
+        std.sys.Fs.write("/nums.txt", std.bytes.of_str("0771234567\n0712345678\n"))?
+        let code = run([
+            "run",
+            "contacts",
+            "--input-json",
+            "{\"input_file\":\"/nums.txt\",\"output_file\":\"/out/contacts.vcf\",\"prefix\":\"Team\"}",
+            "--json",
+            "--yes",
+        ])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"type\":\"hello\",\"protocol\":2")
+        assert out.contains("\"type\":\"started\",\"protocol\":2,\"automation\":\"contacts\"")
+        assert out.contains("\"type\":\"artifact\",\"path\":\"/out/contacts.vcf\"")
+        assert out.contains("\"type\":\"completed\"")
+        let vcf = std.sys.Fs.read_text("/out/contacts.vcf")?
+        assert vcf.contains("TEL;TYPE=CELL:+94771234567")
+        assert vcf.contains("FN:Team 1")
+    }
+}
+
+test "config path and export refuse overwrite" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.sys.Stdio.Capture,
+        std.sys.Process.Test,
+        std.sys.Tty.Live,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        r10n.secrets.SecretStore.Empty,
+        r10n.automations.email.SmtpTransport.Mock,
+        r10n.automations.video.VideoEncoder.Mock,
+        r10n.automations.sinhala_font.Shaper.Stub,
+    } {
+        std.sys.Env.Test.set("R10N_CONFIG_DIR", "/cfg/r10n")
+        assert run(["config", "path"]) == 0u8
+        let p = std.sys.Stdio.Capture.stdout_text()?
+        assert p == "/cfg/r10n/config.json\n"
+
+        assert run(["config", "export", "/export.json"]) == 0u8
+        assert std.sys.Fs.exists("/export.json")?
+        // Second export to same path must fail.
+        assert run(["config", "export", "/export.json"]) == 1u8
+    }
+}
