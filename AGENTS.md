@@ -1,188 +1,141 @@
 # r10n contributor and agent guidelines
 
-r10n automates repetitive workflows through one native Go CLI and a Python
-automation worker. The standalone binary, `uv run`, and `uvx` share the same
-commands, Charm terminal UI, registry contract, and worker protocol.
+r10n is a single native terminal binary written in pure Blood (`v0.0.26`). It
+ships 7 automations across Design (`images`, `website-images`, `video`,
+`sinhala-font`), Documents (`fill-pdfs`), Network (`email`), and Utilities
+(`contacts`).
 
-# Preserve user changes
+## Preserve user changes
 
 - Do not overwrite, restore, reset, or discard user-authored changes.
-- Before editing a file, inspect its current contents and working-tree diff. Use narrow patches that preserve unrelated edits.
-- Recheck the working tree before each write. Treat newly appearing changes as active user work and preserve them; if an edit conflicts, stop and ask how to proceed.
+- Before editing a file, inspect its current contents and working-tree diff. Use
+  narrow patches that preserve unrelated edits.
+- Recheck the working tree before each write. Treat newly appearing changes as
+  active user work and preserve them; if an edit conflicts, stop and ask how to
+  proceed.
 
-## Architecture and ownership
+## Directory layout
 
 ```text
-cmd/r10n/                         Native executable entry point
-internal/cli/                     Commands, flags, settings and status
-internal/tui/                     Charm role-tree picker, forms, review and progress
-internal/backend/                 Python process client, JSON calls and bundle discovery
-internal/settings/                Per-user settings and profile schema
-internal/upgrade/                 Release downloads, archive extraction and bundle swaps
-internal/brand/                   Generated terminal identity
-src/r10n_backend/
-  __main__.py                     Backend modes and package launcher
-  registry/                       Automation metadata, Pydantic inputs, lazy adapters
-  worker.py                       Versioned JSON Lines execution protocol
-  settings.py / secrets.py        Per-user preferences and OS credential store
+package.blood                     Blood v0.0.26 package manifest and capabilities
+package.lock                      Locked Blood dependency graph
+src/
+  main.blood                      Entry point providing live service layers
+  version.blood                   VERSION (matches package.blood) and PROTOCOL_VERSION (2)
+  brand.blood                     Terminal wordmark and identity helpers
+  events.blood                    Protocol v2 EventSink (Text and JsonLines layers)
+  settings.blood                  Per-user config.json schema, validation, atomic writes
+  secrets.blood                   SecretStore service (env override, macOS security, Linux secret-tool)
+  deps.blood                      External binary lookup (R10N_TOOLS_DIR, PATH, standard bins)
+  registry.blood                  Single source of truth for the 7 automations and schemas
+  cli/
+    router.blood                  Top-level command routing, JSON payload decode, exit codes
+    options.blood                 Declarative task flag aliases and help text
+    configure_cmd.blood           `r10n configure` PDF profile wizard
+    settings_cmd.blood            `r10n setup` and `r10n config <action>`
+    status_cmd.blood              `r10n status [--json]`
+  tui/                            Picker, input forms, path picker, progress, settings UI, theme
   automations/
-    design/                       Images, website images, logos, colors, video, Sinhala fonts
-    documents/                    PDF filling and Markdown-to-PDF
-    network/                      Personalized SMTP email and ZLT S10 router SMS
-    utilities/                    Contacts, batch file renaming and CSV validation
-scripts/                          Developer checks, packaging and version tooling
-tests/                            Python tests
-tests/go/                         Standalone Go integration/end-to-end tests
-docs/                             Zensical documentation
+    images.blood                  Batch WebP optimization (optional cwebp, pure-Blood fallback)
+    website_images.blood          Same-site image crawler and converter
+    video.blood                   MP4 slideshow encoder (requires ffmpeg; pdftoppm for PDFs)
+    sinhala_font.blood            Legacy Sinhala TTF specimen & Unicode TTF/WOFF2 builder (hb-shape)
+    sinhala_font_fea.blood        OpenType feature (.fea) compiler
+    sinhala_font_sfnt.blood       SFNT / WOFF2 rebuild helpers
+    fill_pdfs.blood               PDF template inspection, ASCII preview, and filling
+    email.blood                   SMTP delivery with MIME attachments and header sanitization
+    contacts.blood                Sri Lankan phone normalization and vCard 3.0 generation
+site/                             Static documentation site generator (`sh site/build.sh`)
+docs/                             Pure GFM Markdown documentation and brand SVGs
+.github/workflows/                CI and release workflows
+setup.sh                          Contributor helper script
+Justfile                          Task runner aliases
+install.sh                        Checksum-verified binary installer
 ```
 
-Go owns public commands, terminal interactions, system settings UI, upgrades,
-and release progress. Python owns automation schemas, validation, execution,
-and per-user profile resolution. Do not add a second Python CLI/TUI or duplicate
-the registry's automation rules in Go.
+Do not add runtime dependencies on Python, Go, `uv`, `uvx`, Charm, or Zensical.
+`old/` is a local, gitignored reference copy of the legacy implementation — do
+not modify or import from it.
 
-Python backend modes include `catalog`, `worker AUTOMATION_ID`, secret-store
-operations, and PDF inspection/preview. Worker stdout is JSON Lines only;
-diagnostics belong on stderr. Treat the catalog and worker protocol versions
-as a shared Go/Python contract and update tests in both languages when it changes.
+## Blood `v0.0.26` laws and workflow
+
+Standard developer loop from the repository root:
+
+```bash
+blood check                       # type-check and verify effect/capability boundaries
+blood test                        # run unit tests alongside src/ modules (*_tests.blood)
+blood lint                        # static checks
+blood build r10n.main -o ./r10n   # compile the native binary
+sh site/build.sh                  # build the docs site from docs/
+```
+
+Guidelines:
+
+- Keep `src/registry.blood` as the single source of truth for automation
+  metadata, field types, defaults, bounds, and validation.
+- Model side effects and external dependencies with Blood `service` / `layer`
+  interfaces (such as `EventSink`, `SecretStore`, `SmtpTransport`,
+  `VideoEncoder`, `Shaper`) so unit tests run hermetically with mock layers.
+- Keep `package.blood` minimal in capabilities and grants — add only what the
+  dependency actually requires.
+- Keep `events.blood` JSON Lines stdout clean; diagnostics belong on stderr.
+- Always run `blood check`, `blood test`, and `blood lint` before finishing a
+  code change. Run `blood build r10n.main -o ./r10n` when changing CLI/runtime
+  wiring or packaging.
 
 ## Settings, paths, and secrets
 
 - Do not create, discover, or document project-local `local/`, `workspace/`,
   `configs/`, or `.env` trees for normal product use.
-- Store preferences and non-secret named profiles in the OS per-user settings
-  directory. Keep the Go and Python paths and JSON schemas in sync.
-- Store SMTP passwords only in an OS credential service. Never place a secret
-  in settings JSON, command-line arguments, output, fixtures, or logs.
-- Inputs and explicit output paths retain their caller-selected meaning. Use
-  `r10n-output/` as the default output root; do not silently relocate bare paths.
-- `R10N_CONFIG_DIR` is a test/deployment override. It must not default to the
-  current working directory or trigger filesystem creation when read.
+- Per-user settings live in `config.json` resolved in order:
+  `R10N_CONFIG_DIR`, `XDG_CONFIG_HOME/r10n`,
+  `~/Library/Application Support/r10n` (macOS), or `~/.config/r10n` (Linux).
+- Never write SMTP passwords into `config.json`, CLI arguments, fixtures,
+  stdout, or logs. Use `r10n.secrets.SecretStore` or per-process
+  `R10N_SMTP_<PROFILE>_PASSWORD`.
+- Default output root is `r10n-output/`. Never silently relocate explicit
+  caller-supplied paths.
 
-## Toolchains and developer commands
+## External runtime tools
 
-Install Go (version from `go.mod`), Python 3.10–3.12 and uv for source
-development. Use committed `go.sum` and `uv.lock`; do not replace locked sync
-with unconstrained pip installs. `flake.nix` provides the same toolchain for Nix
-users (`nix develop`, or direnv with `.envrc`).
+Resolve external tools exclusively through `r10n.deps.find_tool`:
 
-```bash
-./setup.sh setup                 # Contributor tools, Go modules and hooks
-go run ./cmd/r10n                # Native development entry point
-./setup.sh lint                  # Read-only Go/Python checks
-./setup.sh test                  # Both test suites
-./setup.sh format                # Explicit Black and gofmt rewrites
-./setup.sh check                 # Full checks including docs
-just check                       # Same gate through the root Justfile
-./setup.sh build                 # Host-native bundle and outside-checkout smoke tests
-./setup.sh docs                  # Zensical build
-```
+- `cwebp` (optional for `images` and `website-images`; falls back to pure-Blood `image.webp_encode`).
+- `ffmpeg` (required for `video` encoding).
+- `pdftoppm` (required for `video` PDF slide rasterization).
+- `hb-shape` (required for `sinhala-font` conversion shaping checks).
+- `security` (macOS) / `secret-tool` (Linux) for OS credential storage.
 
-`setup.sh` is developer tooling only. It must not initialize runtime folders or
-write project-local user configuration.
-
-## Browser previews
-
-Use `agent-browser` for local pages and screenshots. Do not launch Chrome or use
-the Chrome DevTools browser for previews.
-
-Hooks and CI share `scripts/check.py`. Pre-commit checks staged Go with gofmt
-without silently writing or restaging files. Pre-push checks Go format/tidy/vet/test,
-Python lock/versions/Black/Ruff/ty/pytest, and documentation.
-
-## Automation requirements
-
-- Support absolute paths outside the checkout and preserve the caller's working directory.
-- Register one Pydantic model and adapter in the Python registry; derive forms
-  and catalog metadata from that source of truth.
-- Keep errors actionable and tests isolated with temporary paths/mocks. Never
-  touch real user data or send email in tests.
-- Interactive work must show a header, labeled validated inputs, a resolved
-  summary, explicit confirmation, and clear status/results.
-- Headless runs require complete inputs and `--yes`; never prompt on redirected
-  stdin. `--yes` skips review, not validation.
-- Keep keyboard instructions discoverable, focus visible, status readable
-  without color, and cancellation behavior testable.
-- Honor accessible linear prompts and reduced-motion settings. Do not animate
-  status when motion is disabled.
-- Preserve worker error codes, cancellation, artifact paths, output redaction,
-  and process cleanup guarantees.
-- Resolve external binaries with `r10n_backend.deps`; install a missing tool
-  through the host package manager when the automation runs. Do not bundle
-  heavyweight tools such as ffmpeg in the native payload.
-
-## Code quality
-
-Python functions require type hints and public functions require Google-style
-docstrings. Use specific helpful exceptions, standard-library/third-party/local
-import order, module-level constants, Black (100 columns), Ruff, and ty.
-
-Go code must be gofmt-formatted and use idiomatic errors and package boundaries.
-Do not add Charm dependencies unless they serve a real UI need; do not import
-Crush internal packages or copy code without license review.
-
-## Testing and builds
-
-Python tests belong in `tests/test_<module>.py`. Go unit tests and component tests
-requiring private package hooks belong beside their package; standalone Go
-integration/end-to-end tests belong in `tests/go/` and use public APIs or compiled
-commands. Do not export production internals or add custom runners to relocate
-tests. `go test ./...` includes both; `go test ./tests/go/...` runs the standalone
-suite. See `tests/go/README.md` for opt-in frozen-bundle workflows.
-Cover invalid and empty inputs, missing files, absolute paths, settings
-round trips, secret handling, accessible/reduced-motion behavior, and cancellation.
-
-CI runs Python 3.10, 3.11 and 3.12, verifies `uv.lock` and `go.mod`, then builds
-on native Linux x86_64, macOS arm64 and Windows x86_64 runners. Go
-cross-compilation alone cannot package native Python dependencies. Build
-dependencies use a separate locked `build` group.
-
-Native bundles must include r10n distribution metadata for
-`importlib.metadata.version("r10n")`; they must not carry browser-picker assets
-or unused Python CLI/TUI frameworks. Preserve Unix runtime symlinks and Go
-`-trimpath -ldflags="-s -w"`. Smoke tests run outside the checkout and verify
-the catalog, worker, contacts, images, and PDF output.
+Do not bundle heavyweight binaries like `ffmpeg` or auto-run OS package
+managers during automation execution.
 
 ## Documentation
 
-Each automation needs `docs/automations/<name>.md`, an index card, and navigation
-in `zensical.toml`. Document the installed terminal flow, `uvx` when relevant,
-accurate parameters/defaults, input/output formats, system profile requirements,
-troubleshooting, and related links. Do not describe project-local configuration
-folders or browser-based setup. Document `--yes` as skipping confirmation,
-not validation.
-
-The homepage automation cards are generated from the registry. Regenerate them
-with `uv run --locked python scripts/render_home_automations.py` after adding or
-renaming an automation; `./setup.sh docs` does it automatically. `scripts/check.py`
-also verifies flag, homepage, and brand artifacts for drift.
-
-## Agent skills
-
-Repository skills live in `.agents/skills/<name>/SKILL.md`. Never put skills or
-decision logs under `docs/`, because every file there is published.
+- Write all `docs/**/*.md` files in clean, pure GFM Markdown so Blood's
+  `pkg/md` renders them without raw inline HTML cards, Jinja syntax, or MkDocs
+  extensions (no `!!! note` admonitions, no YAML icon frontmatter).
+- Use relative `.md` links between documentation pages.
+- Document only shipped automations (`images`, `website-images`, `video`,
+  `sinhala-font`, `fill-pdfs`, `email`, `contacts`) and verify every flag,
+  default, and behavior against `src/cli/options.blood`, `src/cli/router.blood`,
+  and `src/registry.blood`.
+- Document `--yes` as skipping confirmation, not validation.
+- Build the site with `sh site/build.sh` after documentation edits.
 
 ## Versioning and releases
 
-`pyproject.toml` `[project].version` is the only human-edited version. Regenerate
-`uv.lock` with `uv lock`; Go embeds pyproject metadata and the Python backend
-uses installed distribution metadata. Verify before release:
+Keep these two files strictly in sync on every version bump:
+
+- `package.blood` — `version: "X.Y.Z"`
+- `src/version.blood` — `pub const VERSION: str = "X.Y.Z"`
+
+Verify with:
 
 ```bash
-uv run --locked python scripts/release_version.py --check
-go run ./cmd/r10n --version
-uv run --locked python -c 'from importlib.metadata import version; print(version("r10n"))'
+blood build r10n.main -o ./r10n
+./r10n --version
 ```
 
-Choose a semantic version bump based on the highest-impact shipped change:
-fix → patch, feature → minor, breaking change → major. The release preparation
-script never commits, tags, or pushes.
-
-`.github/workflows/release.yml` publishes binaries and checksums after a version
-bump on main. Preserve release asset names and compatibility required by older
-installed updaters; a bridge release alone does not help users who skip releases.
-Do not publish manually or rewrite history.
-
-Use `<type>(<scope>): <description>` commit messages. Review configured remotes
-before publication. Ask before irreversible actions or publishing. Never commit
-secrets, user data, coverage output, or generated native assets.
+Choose semantic bumps based on highest-impact shipped change: fix → patch,
+feature → minor, breaking change → major. Use `<type>(<scope>): <description>`
+commit messages. Never commit secrets, user data, or generated build artifacts.

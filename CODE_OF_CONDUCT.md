@@ -25,35 +25,35 @@ We as contributors and maintainers pledge to make participation in r10n a harass
 
 ### Code Quality
 
-1. **Type Hints Required**: All functions must have type hints
-   ```python
-   def process(data: list[str], config: dict[str, Any]) -> dict[str, int]:
+1. **Explicit types, effects, and errors**: Declare parameter/return types,
+   `needs { ... }` effects, and `fails { ... }` error types clearly in Blood.
+   ```blood
+   pub fn load(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+       std.sys.Fs.read_text(path)?
+   }
    ```
 
-2. **Docstrings Required**: All public functions must have Google-style docstrings
-   ```python
-   def function(arg: str) -> bool:
-       """Short description.
-
-       Args:
-           arg: Description of argument
-
-       Returns:
-           Description of return value
-       """
+2. **Actionable error messages**: Return specific error structs with helpful,
+   user-facing context.
+   ```blood
+   fail PdfError { message: "template PDF not found: ${path}" }
    ```
 
-3. **Error Handling**: Use specific exceptions with helpful messages
-   ```python
-   if not path.exists():
-       raise FileNotFoundError(f"Input file not found: {path}")
-   ```
+3. **Hermetic services**: Model external boundaries (filesystem, network,
+   process, secrets, SMTP, video encoding, shaping) through Blood `service` /
+   `layer` interfaces so tests stay isolated and deterministic.
 
 ### Testing Requirements
 
-- All automations must have tests in `tests/`
-- Aim for >80% code coverage
-- Run tests before committing: `uv run pytest`
+- Add unit tests alongside each module as `*_tests.blood`
+- Never touch real user settings, credentials, or send real email in tests
+- Run checks before committing:
+  ```bash
+  blood check
+  blood test
+  blood lint
+  blood build r10n.main -o ./r10n
+  ```
 
 ### untangle-codebase
 
@@ -73,11 +73,8 @@ structural changes. Work in small, independently verified units.
    and disabled tests. Check whether each serves a real requirement before
    changing it.
 3. **Redesign around change.** Put rules that change together together, separate
-   those that change independently, and depend on stable contracts. Document
-   each proposed fix above the problems it addresses in a decision log. Use
-   import graphs and Git history as evidence where useful. In Python, consider
-   imports, module globals, protocols, and file paths; in Go, consider package
-   dependencies, interfaces, exported APIs, and error handling.
+   those that change independently, and depend on stable contracts. Consider
+   namespaces, service/layer boundaries, public APIs, and error types.
 4. **Implement and verify.** Apply the decisions in focused steps, retaining
    compatibility cases that remain necessary. Check behavior at each step and
    keep a regression safety net. If comment cleanup was selected, retain
@@ -86,7 +83,7 @@ structural changes. Work in small, independently verified units.
    observable regressions and rewrite tests coupled to implementation details.
 5. **Review again.** Re-examine the dependency graph and remaining special
    cases, involve independent reviewers or agents when available, and repeat
-   for issues worth fixing. Run the relevant tests and verify the actual output
+   for issues worth fixing. Run the relevant checks and verify the actual output
    before declaring the work complete.
 
 ### Commit Messages
@@ -107,18 +104,19 @@ Types:
 
 Examples:
 ```
-feat(automations): add PDF merger automation
+feat(automations): add PDF preview alignment option
 fix(contacts): handle international phone formats
-docs(automations): add colors automation documentation
+docs(automations): update video prerequisite notes
 ```
 
 ### Pull Request Process
 
-1. Update documentation for any new features
-2. Add tests for new functionality
-3. Ensure all tests pass: `uv run pytest`
-4. Ensure code passes linting: `uv run ruff check src tests`
-5. Update CHANGELOG.md if applicable
+1. Update documentation in `docs/` for any user-visible changes
+2. Add tests in `*_tests.blood` for new functionality
+3. Ensure `blood check` passes
+4. Ensure `blood test` passes
+5. Ensure `blood lint` passes
+6. Ensure `blood build r10n.main -o ./r10n` succeeds
 
 ## Enforcement
 

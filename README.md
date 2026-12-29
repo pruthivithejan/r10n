@@ -1,143 +1,141 @@
 <img src="docs/assets/brand/r10n.svg" width="220" alt="r10n — solid block wordmark">
 
-**Routine automation in an accessible, keyboard-first terminal.**
+**Routine automation in a single native, accessible terminal binary.**
 
-[![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Go](https://img.shields.io/badge/Go-native-00ADD8.svg)](https://go.dev/)
-[![uv](https://img.shields.io/badge/uv-Package%20Manager-green.svg)](https://docs.astral.sh/uv/)
-[![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Blood](https://img.shields.io/badge/Blood-0.0.26-b91c1c.svg)](https://github.com/pruthivithejan/r10n)
+[![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE.md)
 
-r10n combines a native Go terminal interface with Python automations. It helps
-you generate contacts, personalize PDFs, optimize images, send email, validate
-CSV data, and handle other repetitive tasks.
+r10n is written in pure Blood (`v0.0.26`). It compiles to a single native
+executable with zero runtime interpreters or package managers and ships 7
+automations across Design (`images`, `website-images`, `video`,
+`sinhala-font`), Documents (`fill-pdfs`), Network (`email`), and Utilities
+(`contacts`).
 
-## Run Locally
+## Run locally
 
-Work from the repository root.
+Work from the repository root with Blood `v0.0.26` installed.
 
-### Nix (optional)
-
-```bash
-nix develop          # Go, Python 3.12, uv, just, lefthook
-# or, with direnv:
-direnv allow
-```
-
-### Standard toolchain
-
-Go (version from `go.mod`), Python 3.11–3.12, and uv:
+### Helper script and Justfile
 
 ```bash
-./setup.sh setup     # uv sync, go mod download, lefthook install
+./setup.sh check     # check, lint, test, docs site build
+./setup.sh test      # blood test
+./setup.sh build     # compile ./r10n
+./setup.sh docs      # build documentation site (sh site/build.sh)
+./setup.sh serve     # build and serve the website at http://localhost:8000
 ```
 
-### CLI from source
+If `just` is installed, the same entry points are available via `Justfile`
+(`just check`, `just test`, `just lint`, `just build`, `just docs`, `just serve`).
+
+### Website and docs
+
+The website and documentation site are built in pure Blood under `site/`
+(using pinned `anomalyco/blood-web` and `pkg/md`):
 
 ```bash
-go run ./cmd/r10n              # picker
-go run ./cmd/r10n list         # registry
-./setup.sh run contacts        # forwards flags to the native CLI
+./setup.sh serve             # build and preview locally at http://localhost:8000 (or `just serve`)
+sh site/build.sh             # one-off build into site/dist/ (runs check + site_tests.blood)
+BASE_PATH=/r10n sh site/build.sh   # subpath build matching GitHub Pages
 ```
 
-The native CLI resolves the Python backend from the source checkout with
-`uv run --locked` unless `R10N_BACKEND` or `R10N_PYTHON` is set.
+On the first run, `site/build.sh` fetches the pinned `blood-web` commit into
+`site/.blood-web/`. Set `SKIP_TESTS=1` to skip the generator's unit tests or
+`BLOOD_WEB_DIR` to point at a local `blood-web` checkout.
 
-### Documentation
+### Direct Blood commands
 
 ```bash
-uv run --locked python scripts/render_home_automations.py
-uv run --locked zensical serve -o      # http://localhost:8000
-./setup.sh docs                        # one-off build into site/
+blood check
+blood test
+blood lint
+blood build r10n.main -o ./r10n
+sh site/build.sh
 ```
 
-### Checks, tests, and builds
+Run the compiled binary directly:
 
 ```bash
-./setup.sh check     # Go + Python + docs + generated-artifact drift
-./setup.sh test      # go test ./... + pytest
-./setup.sh build     # native bundle and outside-checkout smoke test
-go test ./tests/go/...   # standalone compiled-command suite only
+./r10n              # searchable automation picker
+./r10n list         # grouped catalog
+./r10n contacts     # guided input form
 ```
-
-If `just` is installed, the same entry points are available as `just setup`,
-`just check`, `just test`, `just run <args>`, `just gen`, `just serve`,
-`just docs`, and `just build`.
-
-Go owns command routing, Charm forms, progress, and release downloads. Python
-owns the registry and automation worker; both communicate through versioned JSON
-Lines protocol v2.
 
 ## Install
 
-The standalone installer is the recommended way to use r10n. It verifies the
-release checksum and shows real download progress:
+Install the standalone native binary with checksum verification:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pruthivithejan/r10n/main/install.sh | sh
 r10n
 ```
 
-The installer currently supports Linux x86_64 and macOS arm64. Windows x86_64
-users can download the standalone `.exe` from the
-[releases page](https://github.com/pruthivithejan/r10n/releases). The installed
-application includes its Python worker; Python and uv are not needed at runtime.
+To build from source instead, run `blood build r10n.main -o ./r10n`.
 
-To use a released version without a persistent standalone install:
+### Optional external tools
 
-```bash
-uvx --from git+https://github.com/pruthivithejan/r10n.git r10n
-```
+r10n discovers external executables in `R10N_TOOLS_DIR`, `PATH`,
+`/opt/homebrew/bin`, `/usr/local/bin`, and `/usr/bin`:
+
+- `cwebp` — optional for `images` and `website-images` (falls back to pure-Blood WebP encoding).
+- `ffmpeg` — required by `video` to encode MP4 output.
+- `pdftoppm` (Poppler) — required by `video` when PDF slides are included.
+- `hb-shape` (HarfBuzz) — required by `sinhala-font` in conversion mode for shaping verification.
+- OS keychain (`security` on macOS, `secret-tool` on Linux for lookup/delete) or per-process `R10N_SMTP_<PROFILE>_PASSWORD` for `email`.
 
 ## Use
 
-Run `r10n` to open the searchable automation picker, or start an automation
+Run `r10n` to open the searchable automation picker, or launch any task
 directly:
 
 ```bash
-r10n contacts
 r10n images
-r10n video --input ./brand-export
-r10n list
+r10n website-images --url https://example.com --yes
+r10n video --input ./brand-export --yes
+r10n sinhala-font --input ./font.ttf --yes
+r10n fill-pdfs --config conference --recipients ./people.csv --yes
+r10n email --smtp-profile work --recipients ./people.csv --body ./msg.txt --yes
+r10n contacts --input ./numbers.txt --output ./contacts.vcf --yes
+r10n list --json
 ```
 
-Forms validate inputs and review the operation before running. `r10n --help`
-lists command-line options. Noninteractive execution requires complete inputs
-and `--yes`; that skips confirmation, not validation.
+Interactive forms validate inputs and confirm before executing. `r10n --help`
+and `r10n <automation> --help` list supported flags. Noninteractive runs
+require complete inputs and `--yes` (`-y`), which skips confirmation — not
+validation.
 
-Set up terminal preferences, reusable profiles, and secure credentials from
-the terminal:
+Use `r10n --accessible` for linear prompts and static progress, or
+`r10n --no-motion` to disable animated indicators. Both flags must appear before
+the subcommand.
+
+## Configuration and outputs
 
 ```bash
 r10n setup
 r10n config path
 r10n configure --template /path/to/template.pdf
 r10n config add-smtp-profile work
+r10n status
 ```
 
-Settings and named profiles are saved in the operating system's per-user config
-directory. SMTP passwords are stored in the OS credential manager, not in the
-settings file. `r10n config edit` changes preferences; use `r10n config
-edit-smtp-profile NAME` or `r10n configure` to update profiles.
+Settings and named profiles live in `config.json` inside your OS per-user
+config directory (`R10N_CONFIG_DIR`, `XDG_CONFIG_HOME/r10n`,
+`~/Library/Application Support/r10n` on macOS, or `~/.config/r10n` on Linux).
+SMTP passwords are never written to `config.json`; use the OS credential store
+or `R10N_SMTP_<PROFILE>_PASSWORD`.
 
-Use `r10n --accessible` for plain linear prompts and static progress, or
-`r10n --no-motion` to disable animated progress. These options can also be set
-as terminal preferences with `r10n setup`.
-
-## Configuration and outputs
-
-`r10n config path` prints the system settings file location. The file can be
-edited directly, or through `r10n setup` and the profile commands. Imports and
-exports use explicit paths; exports never include credential values.
-
-Inputs and outputs are ordinary paths that you choose. The default output root
-is `./r10n-output`; change it in `r10n setup` to use another directory. r10n
-does not create a project-local configuration tree or load project `.env` files.
+By default, generated outputs go under `./r10n-output` relative to your
+working directory (change it in `r10n setup`). Explicit `--output` paths are
+used as given.
 
 ## Documentation
 
-- [Get started](https://pruthivithejan.github.io/r10n/get-started/)
-- [Terminal configuration](https://pruthivithejan.github.io/r10n/get-started/terminal-configuration/)
-- [Automations](https://pruthivithejan.github.io/r10n/automations/)
+- [Get started](docs/get-started/index.md)
+- [Install Binary](docs/get-started/install-binary.md)
+- [Run on Terminal](docs/get-started/run-on-terminal.md)
+- [Native terminal UI](docs/get-started/native-shell.md)
+- [Terminal configuration](docs/get-started/terminal-configuration.md)
+- [Automations](docs/automations/index.md)
 - [Contributor guidelines](AGENTS.md)
 
-MIT — see [LICENSE](LICENSE). By [Pruthivi Thejan](https://github.com/pruthivithejan).
+MIT — see [LICENSE.md](LICENSE.md). By [Pruthivi Thejan](https://github.com/pruthivithejan).
