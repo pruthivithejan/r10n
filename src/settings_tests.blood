@@ -1,0 +1,127 @@
+namespace r10n.settings
+
+test "defaults load without creating files" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("R10N_CONFIG_DIR", "/cfg/r10n")
+        let doc = load()?
+        assert doc.version == VERSION
+        assert doc.theme == "dark"
+        assert !doc.accessible
+        assert !doc.reduced_motion
+        assert doc.smtp_profiles.len() == 0
+        assert doc.pdf_profiles.len() == 0
+        assert !std.sys.Fs.exists("/cfg/r10n/config.json")?
+    }
+}
+
+test "settings_dir respects env precedence" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/alice")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        assert settings_dir() == "/xdg/r10n"
+        std.sys.Env.Test.set("R10N_CONFIG_DIR", "/custom/r10n")
+        assert settings_dir() == "/custom/r10n"
+        assert settings_path() == "/custom/r10n/config.json"
+    }
+}
+
+test "save round-trips smtp and pdf profiles" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("R10N_CONFIG_DIR", "/cfg/r10n")
+        let doc = defaults()
+        doc.theme = "light"
+        doc.accessible = true
+        doc.output_directory = "/out"
+        doc.smtp_profiles.insert("work", SmtpProfile {
+            smtp_server: "smtp.example.com",
+            smtp_port: 587,
+            email: "me@example.com",
+            subject: "Hello",
+            use_tls: true,
+        })
+        doc.active_smtp_profile = "work"
+        let fields: Map<str, PdfFieldConfig> = Map.new()
+        fields.insert("Name", PdfFieldConfig {
+            x: 100.0,
+            y: 200.0,
+            font_size: 14.0,
+            font_weight: "bold",
+            alignment: "center",
+            color: [0.0, 0.0, 0.0],
+        })
+        doc.pdf_profiles.insert("cert", PdfProfile {
+            template_pdf: "/templates/cert.pdf",
+            output_directory: "/out/certs",
+            font_family: "Helvetica",
+            fields,
+        })
+        doc.active_pdf_profile = "cert"
+
+        let saved_path = save(doc)?
+        assert saved_path == "/cfg/r10n/config.json"
+
+        let loaded = load()?
+        assert loaded.theme == "light"
+        assert loaded.accessible
+        assert loaded.output_directory == "/out"
+        assert loaded.active_smtp_profile == "work"
+        assert loaded.active_pdf_profile == "cert"
+        let smtp = loaded.smtp_profiles.lookup("work")
+        assert smtp is .Some(_)
+    }
+}
+
+test "record_recent prepends deduplicates and caps at 5" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("R10N_CONFIG_DIR", "/cfg/r10n")
+        record_recent("images")?
+        record_recent("video")?
+        record_recent("email")?
+        record_recent("contacts")?
+        record_recent("fill-pdfs")?
+        record_recent("video")?
+        record_recent("sinhala-font")?
+        let doc = load()?
+        assert doc.recent_automations.len() == 5
+        assert doc.recent_automations[0] == "sinhala-font"
+        assert doc.recent_automations[1] == "video"
+        assert doc.recent_automations[2] == "fill-pdfs"
+        assert doc.recent_automations[3] == "contacts"
+        assert doc.recent_automations[4] == "email"
+    }
+}
+
+test "validate rejects bad theme port and missing active profile" {
+    let bad_theme = defaults()
+    bad_theme.theme = "neon"
+    let r1 = try validate(bad_theme)
+    assert r1.is_err()
+
+    let bad_active = defaults()
+    bad_active.active_smtp_profile = "missing"
+    let r2 = try validate(bad_active)
+    assert r2.is_err()
+
+    let bad_port = defaults()
+    bad_port.smtp_profiles.insert("bad", SmtpProfile {
+        smtp_server: "smtp.example.com",
+        smtp_port: 70000,
+        email: "a@b.com",
+    })
+    let r3 = try validate(bad_port)
+    assert r3.is_err()
+}
+
+test "decode_document rejects unknown fields and newer versions" {
+    let r1 = try decode_document("{\"version\":1,\"theme\":\"dark\",\"bogus\":true}")
+    assert r1.is_err()
+
+    let r2 = try decode_document("{\"version\":99,\"theme\":\"dark\"}")
+    assert r2.is_err()
+}
+
+test "resolve_profile_name falls back to active" {
+    assert resolve_profile_name("custom", "default") == "custom"
+    assert resolve_profile_name("   ", "default") == "default"
+    assert resolve_profile_name("", "work") == "work"
+}

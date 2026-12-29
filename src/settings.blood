@@ -1,0 +1,627 @@
+namespace r10n.settings
+
+/// Current settings schema version.
+pub const VERSION: u64 = 1
+
+/// Maximum number of recent automations remembered.
+pub const MAX_RECENT: u64 = 5
+
+/// Error returned when settings are invalid or cannot be decoded.
+@derive(std.Eq)
+pub struct SettingsError {
+    pub message: str,
+}
+
+impl std.Show for SettingsError {
+    fn show(e: SettingsError, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+/// Named SMTP profile (password deliberately excluded; lives in `r10n.secrets`).
+@derive(std.Json)
+pub struct SmtpProfile {
+    pub smtp_server: str,
+    pub smtp_port: u64,
+    pub email: str,
+    pub subject: str = "",
+    pub use_tls: bool = true,
+}
+
+/// One placed text field inside a PDF template profile.
+@derive(std.Json)
+pub struct PdfFieldConfig {
+    pub x: f64,
+    pub y: f64,
+    pub font_size: f64,
+    pub font_weight: str = "normal",
+    pub alignment: str = "left",
+    pub color: Vec<f64> = [],
+    pub max_width: f64 = 0.0,
+    pub font_path: str = "",
+}
+
+/// Named PDF template filling profile.
+pub struct PdfProfile {
+    pub template_pdf: str,
+    pub output_directory: str,
+    pub font_family: str = "Helvetica",
+    pub fields: Map<str, PdfFieldConfig> = Map.new(),
+}
+
+/// Per-user, non-secret preferences and named profiles.
+pub struct Document {
+    pub version: u64 = 1,
+    pub theme: str = "dark",
+    pub accessible: bool = false,
+    pub reduced_motion: bool = false,
+    pub recent_automations: Vec<str> = [],
+    pub output_directory: str = "",
+    pub active_smtp_profile: str = "",
+    pub smtp_profiles: Map<str, SmtpProfile> = Map.new(),
+    pub active_pdf_profile: str = "",
+    pub pdf_profiles: Map<str, PdfProfile> = Map.new(),
+}
+
+/// Returns a fresh default settings document.
+pub fn defaults() -> Document {
+    Document {
+        version: VERSION,
+        theme: "dark",
+        accessible: false,
+        reduced_motion: false,
+        recent_automations: [],
+        output_directory: "",
+        active_smtp_profile: "",
+        smtp_profiles: Map.new(),
+        active_pdf_profile: "",
+        pdf_profiles: Map.new(),
+    }
+}
+
+priv fn expand_tilde(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.Env.var("HOME") ?? path.clone()
+    }
+    if path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            return std.path.join(home, path[2..path.len()].clone())
+        }
+    }
+    path.clone()
+}
+
+/// Returns the per-user r10n config directory without creating it.
+/// Order: `R10N_CONFIG_DIR`, `XDG_CONFIG_HOME/r10n`, `HOME/Library/Application Support/r10n`
+/// on macOS, or `HOME/.config/r10n` on Linux/other POSIX hosts.
+pub fn settings_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("R10N_CONFIG_DIR") is .Some(configured) {
+        let trimmed = configured.trim()
+        if !trimmed.is_empty() {
+            return expand_tilde(trimmed)
+        }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(trimmed, "r10n")
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    if std.os.macos() {
+        std.path.join(std.path.join(home, "Library/Application Support"), "r10n")
+    } else {
+        std.path.join(std.path.join(home, ".config"), "r10n")
+    }
+}
+
+/// Returns the path to `config.json` without creating it.
+pub fn settings_path() -> str needs { std.sys.Env } {
+    std.path.join(settings_dir(), "config.json")
+}
+
+/// Returns `requested` when non-empty after trimming, else `active`.
+pub fn resolve_profile_name(requested: str, active: str) -> str {
+    let trimmed = requested.trim()
+    if !trimmed.is_empty() {
+        trimmed.clone()
+    } else {
+        active.trim().clone()
+    }
+}
+
+/// Deduplicates, trims, and caps recent automation IDs to `MAX_RECENT`.
+pub fn normalize_recent(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in values {
+        let v = raw.trim()
+        if v.is_empty() {
+            continue
+        }
+        if !out.contains(v) {
+            out.push(v)
+        }
+        if out.len() == MAX_RECENT {
+            break
+        }
+    }
+    out
+}
+
+/// Validates a settings document (without mutating disk).
+pub fn validate(doc: Document) fails { SettingsError } {
+    if doc.version > VERSION {
+        fail SettingsError {
+            message: "settings version ${doc.version} is newer than supported version ${VERSION}",
+        }
+    }
+    let theme = if doc.theme.is_empty() { "dark" } else { doc.theme }
+    if theme != "dark" && theme != "light" && theme != "system" {
+        fail SettingsError { message: "unsupported theme \"${theme}\"" }
+    }
+    if !doc.active_smtp_profile.is_empty() && !doc.smtp_profiles.contains(doc.active_smtp_profile) {
+        fail SettingsError {
+            message: "active SMTP profile \"${doc.active_smtp_profile}\" does not exist",
+        }
+    }
+    if !doc.active_pdf_profile.is_empty() && !doc.pdf_profiles.contains(doc.active_pdf_profile) {
+        fail SettingsError {
+            message: "active PDF profile \"${doc.active_pdf_profile}\" does not exist",
+        }
+    }
+    doc.smtp_profiles.for_each { name, profile =>
+        if name.is_empty() || profile.smtp_server.is_empty() || profile.smtp_port < 1 || profile.smtp_port > 65535 || profile.email.is_empty() {
+            fail SettingsError {
+                message: "SMTP profile \"${name}\" needs a server, valid port (1-65535), and sender address",
+            }
+        }
+    }
+    doc.pdf_profiles.for_each { name, profile =>
+        if name.is_empty() || profile.template_pdf.is_empty() || profile.output_directory.is_empty() || profile.fields.len() == 0 {
+            fail SettingsError {
+                message: "PDF profile \"${name}\" needs a template, output directory, and at least one field",
+            }
+        }
+        profile.fields.for_each { field_name, field =>
+            if field_name.is_empty() || field.x < 0.0 || field.y < 0.0 || field.font_size <= 0.0 {
+                fail SettingsError {
+                    message: "PDF profile \"${name}\" contains invalid settings for field \"${field_name}\"",
+                }
+            }
+            let align = if field.alignment.is_empty() { "left" } else { field.alignment }
+            if align != "left" && align != "center" && align != "right" {
+                fail SettingsError {
+                    message: "PDF profile \"${name}\" has unsupported alignment for field \"${field_name}\"",
+                }
+            }
+            if field.color.len() != 0 && field.color.len() != 3 {
+                fail SettingsError {
+                    message: "PDF profile \"${name}\" needs three color components for field \"${field_name}\"",
+                }
+            }
+            if field.max_width < 0.0 {
+                fail SettingsError {
+                    message: "PDF profile \"${name}\" has invalid maximum width for field \"${field_name}\"",
+                }
+            }
+        }
+    }
+}
+
+priv fn normalize_doc(mut doc: Document) {
+    if doc.version == 0 {
+        doc.version = VERSION
+    }
+    if doc.theme.is_empty() {
+        doc.theme = "dark"
+    }
+    doc.recent_automations = normalize_recent(doc.recent_automations)
+}
+
+priv fn push_f64(mut out: std.bytes.Bytes, x: f64) {
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    out.push_str(s)
+}
+
+/// Encodes a `SmtpProfile` as JSON into `out`.
+pub fn encode_smtp_profile(profile: SmtpProfile, mut out: std.bytes.Bytes) {
+    out.push_str("{\"smtp_server\":")
+    std.json.push_str(mut out, profile.smtp_server)
+    out.push_str(",\"smtp_port\":")
+    out.push_u64(profile.smtp_port)
+    out.push_str(",\"email\":")
+    std.json.push_str(mut out, profile.email)
+    out.push_str(",\"subject\":")
+    std.json.push_str(mut out, profile.subject)
+    out.push_str(",\"use_tls\":")
+    out.push_str(if profile.use_tls { "true" } else { "false" })
+    out.push_byte(125u8)
+}
+
+/// Encodes a `PdfFieldConfig` as JSON into `out`.
+pub fn encode_pdf_field(field: PdfFieldConfig, mut out: std.bytes.Bytes) {
+    out.push_str("{\"x\":")
+    push_f64(mut out, field.x)
+    out.push_str(",\"y\":")
+    push_f64(mut out, field.y)
+    out.push_str(",\"font_size\":")
+    push_f64(mut out, field.font_size)
+    if !field.font_weight.is_empty() {
+        out.push_str(",\"font_weight\":")
+        std.json.push_str(mut out, field.font_weight)
+    }
+    let align = if field.alignment.is_empty() { "left" } else { field.alignment }
+    out.push_str(",\"alignment\":")
+    std.json.push_str(mut out, align)
+    if field.color.len() > 0 {
+        out.push_str(",\"color\":[")
+        for i in 0..field.color.len() {
+            if i > 0 {
+                out.push_byte(44u8)
+            }
+            push_f64(mut out, field.color[i])
+        }
+        out.push_byte(93u8)
+    }
+    if field.max_width > 0.0 {
+        out.push_str(",\"max_width\":")
+        push_f64(mut out, field.max_width)
+    }
+    if !field.font_path.is_empty() {
+        out.push_str(",\"font_path\":")
+        std.json.push_str(mut out, field.font_path)
+    }
+    out.push_byte(125u8)
+}
+
+/// Encodes a `PdfProfile` as JSON into `out`.
+pub fn encode_pdf_profile(profile: PdfProfile, mut out: std.bytes.Bytes) {
+    out.push_str("{\"template_pdf\":")
+    std.json.push_str(mut out, profile.template_pdf)
+    out.push_str(",\"output_directory\":")
+    std.json.push_str(mut out, profile.output_directory)
+    out.push_str(",\"font_family\":")
+    let family = if profile.font_family.is_empty() { "Helvetica" } else { profile.font_family }
+    std.json.push_str(mut out, family)
+    out.push_str(",\"fields\":{")
+    let first = true
+    profile.fields.for_each { k, v =>
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_byte(58u8)
+        encode_pdf_field(v, mut out)
+    }
+    out.push_str("}}")
+}
+
+/// Encodes a settings `Document` as pretty-printed JSON with trailing newline.
+pub fn encode_document(doc: Document) -> str {
+    let out = std.bytes.Bytes.new()
+    let ver = if doc.version == 0 { VERSION } else { doc.version }
+    let theme = if doc.theme.is_empty() { "dark" } else { doc.theme }
+    out.push_str("{\"version\":")
+    out.push_u64(ver)
+    out.push_str(",\"theme\":")
+    std.json.push_str(mut out, theme)
+    out.push_str(",\"accessible\":")
+    out.push_str(if doc.accessible { "true" } else { "false" })
+    out.push_str(",\"reduced_motion\":")
+    out.push_str(if doc.reduced_motion { "true" } else { "false" })
+    if doc.recent_automations.len() > 0 {
+        out.push_str(",\"recent_automations\":[")
+        for i in 0..doc.recent_automations.len() {
+            if i > 0 {
+                out.push_byte(44u8)
+            }
+            std.json.push_str(mut out, doc.recent_automations[i])
+        }
+        out.push_byte(93u8)
+    }
+    if !doc.output_directory.is_empty() {
+        out.push_str(",\"output_directory\":")
+        std.json.push_str(mut out, doc.output_directory)
+    }
+    if !doc.active_smtp_profile.is_empty() {
+        out.push_str(",\"active_smtp_profile\":")
+        std.json.push_str(mut out, doc.active_smtp_profile)
+    }
+    if doc.smtp_profiles.len() > 0 {
+        out.push_str(",\"smtp_profiles\":{")
+        let first = true
+        doc.smtp_profiles.for_each { k, v =>
+            if !first {
+                out.push_byte(44u8)
+            }
+            first = false
+            std.json.push_str(mut out, k)
+            out.push_byte(58u8)
+            encode_smtp_profile(v, mut out)
+        }
+        out.push_byte(125u8)
+    }
+    if !doc.active_pdf_profile.is_empty() {
+        out.push_str(",\"active_pdf_profile\":")
+        std.json.push_str(mut out, doc.active_pdf_profile)
+    }
+    if doc.pdf_profiles.len() > 0 {
+        out.push_str(",\"pdf_profiles\":{")
+        let first = true
+        doc.pdf_profiles.for_each { k, v =>
+            if !first {
+                out.push_byte(44u8)
+            }
+            first = false
+            std.json.push_str(mut out, k)
+            out.push_byte(58u8)
+            encode_pdf_profile(v, mut out)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_byte(125u8)
+    let raw = out.to_str() catch { std.Malformed { .. } => "{}" }
+    let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+    pretty.push("\n")
+    pretty
+}
+
+/// Decodes a `SmtpProfile` from a `std.json.Cursor`.
+pub fn decode_smtp_profile_cursor(c: std.json.Cursor) -> SmtpProfile fails { SettingsError } {
+    try {
+        if c.kind()? != .Object {
+            fail SettingsError { message: "SMTP profile must be a JSON object" }
+        }
+        let smtp_server = ""
+        let smtp_port: u64 = 0
+        let email = ""
+        let subject = ""
+        let use_tls = true
+        let cur = c
+        while cur.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            match key {
+                "smtp_server" => smtp_server = field.value.as_str()?,
+                "smtp_port" => smtp_port = field.value.as_u64()?,
+                "email" => email = field.value.as_str()?,
+                "subject" => subject = field.value.as_str()?,
+                "use_tls" => use_tls = field.value.as_bool()?,
+                _ => fail SettingsError { message: "unknown SMTP profile field \"${key}\"" },
+            }
+        }
+        SmtpProfile { smtp_server, smtp_port, email, subject, use_tls }
+    } catch {
+        SettingsError { message } => fail SettingsError { message },
+        std.json.Bad { .. } => fail SettingsError { message: "invalid SMTP profile JSON" },
+    }
+}
+
+/// Decodes a `PdfFieldConfig` from a `std.json.Cursor`.
+pub fn decode_pdf_field_cursor(c: std.json.Cursor) -> PdfFieldConfig fails { SettingsError } {
+    try {
+        if c.kind()? != .Object {
+            fail SettingsError { message: "PDF field config must be a JSON object" }
+        }
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        let font_size: f64 = 0.0
+        let font_weight = "normal"
+        let alignment = "left"
+        let color: Vec<f64> = []
+        let max_width: f64 = 0.0
+        let font_path = ""
+        let cur = c
+        while cur.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            match key {
+                "x" => x = field.value.as_f64()?,
+                "y" => y = field.value.as_f64()?,
+                "font_size" => font_size = field.value.as_f64()?,
+                "font_weight" => {
+                    match field.value.kind()? {
+                        .Str => font_weight = field.value.as_str()?,
+                        .Number => {
+                            let n = field.value.as_i64()?
+                            font_weight = "$n"
+                        },
+                        .Bool => {
+                            font_weight = if field.value.as_bool()? { "bold" } else { "normal" }
+                        },
+                        .Null => font_weight = "normal",
+                        _ => fail SettingsError { message: "invalid font_weight value" },
+                    }
+                },
+                "alignment" => alignment = field.value.as_str()?,
+                "color" => {
+                    if field.value.kind()? != .Null {
+                        let arr = field.value
+                        while arr.next_elem()? is .Some(elem) {
+                            color.push(elem.as_f64()?)
+                        }
+                    }
+                },
+                "max_width" => {
+                    if field.value.kind()? != .Null {
+                        max_width = field.value.as_f64()?
+                    }
+                },
+                "font_path" => {
+                    if field.value.kind()? != .Null {
+                        font_path = field.value.as_str()?
+                    }
+                },
+                _ => fail SettingsError { message: "unknown PDF field property \"${key}\"" },
+            }
+        }
+        PdfFieldConfig { x, y, font_size, font_weight, alignment, color, max_width, font_path }
+    } catch {
+        SettingsError { message } => fail SettingsError { message },
+        std.json.Bad { .. } => fail SettingsError { message: "invalid PDF field JSON" },
+    }
+}
+
+/// Decodes a `PdfProfile` from a `std.json.Cursor`.
+pub fn decode_pdf_profile_cursor(c: std.json.Cursor) -> PdfProfile fails { SettingsError } {
+    try {
+        if c.kind()? != .Object {
+            fail SettingsError { message: "PDF profile must be a JSON object" }
+        }
+        let template_pdf = ""
+        let output_directory = ""
+        let font_family = "Helvetica"
+        let fields: Map<str, PdfFieldConfig> = Map.new()
+        let cur = c
+        while cur.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            match key {
+                "template_pdf" => template_pdf = field.value.as_str()?,
+                "output_directory" => output_directory = field.value.as_str()?,
+                "font_family" => font_family = field.value.as_str()?,
+                "fields" => {
+                    if field.value.kind()? != .Object {
+                        fail SettingsError { message: "PDF profile fields must be a JSON object" }
+                    }
+                    let fc = field.value
+                    while fc.next_field()? is .Some(entry) {
+                        let fname = entry.key_str()?
+                        let cfg = decode_pdf_field_cursor(entry.value)?
+                        fields.insert(fname, cfg)
+                    }
+                },
+                _ => fail SettingsError { message: "unknown PDF profile field \"${key}\"" },
+            }
+        }
+        PdfProfile { template_pdf, output_directory, font_family, fields }
+    } catch {
+        SettingsError { message } => fail SettingsError { message },
+        std.json.Bad { .. } => fail SettingsError { message: "invalid PDF profile JSON" },
+    }
+}
+
+/// Decodes a settings `Document` from JSON text, rejecting unknown fields.
+pub fn decode_document(text: str) -> Document fails { SettingsError } {
+    let doc = defaults()
+    let raw_bytes = std.bytes.of_str(text)
+    try {
+        let cur = std.json.Cursor.new(raw_bytes)
+        if cur.kind()? != .Object {
+            fail SettingsError { message: "settings must be a JSON object" }
+        }
+        while cur.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            match key {
+                "version" => doc.version = field.value.as_u64()?,
+                "theme" => doc.theme = field.value.as_str()?,
+                "accessible" => doc.accessible = field.value.as_bool()?,
+                "reduced_motion" => doc.reduced_motion = field.value.as_bool()?,
+                "recent_automations" => {
+                    if field.value.kind()? != .Null {
+                        let arr = field.value
+                        while arr.next_elem()? is .Some(elem) {
+                            doc.recent_automations.push(elem.as_str()?)
+                        }
+                    }
+                },
+                "output_directory" => {
+                    if field.value.kind()? != .Null {
+                        doc.output_directory = field.value.as_str()?
+                    }
+                },
+                "active_smtp_profile" => {
+                    if field.value.kind()? != .Null {
+                        doc.active_smtp_profile = field.value.as_str()?
+                    }
+                },
+                "smtp_profiles" => {
+                    if field.value.kind()? != .Null {
+                        let mc = field.value
+                        while mc.next_field()? is .Some(entry) {
+                            let name = entry.key_str()?
+                            let p = decode_smtp_profile_cursor(entry.value)?
+                            doc.smtp_profiles.insert(name, p)
+                        }
+                    }
+                },
+                "active_pdf_profile" => {
+                    if field.value.kind()? != .Null {
+                        doc.active_pdf_profile = field.value.as_str()?
+                    }
+                },
+                "pdf_profiles" => {
+                    if field.value.kind()? != .Null {
+                        let mc = field.value
+                        while mc.next_field()? is .Some(entry) {
+                            let name = entry.key_str()?
+                            let p = decode_pdf_profile_cursor(entry.value)?
+                            doc.pdf_profiles.insert(name, p)
+                        }
+                    }
+                },
+                _ => fail SettingsError { message: "unknown settings field \"${key}\"" },
+            }
+        }
+    } catch {
+        SettingsError { message } => fail SettingsError { message },
+        std.json.Bad { .. } => fail SettingsError { message: "invalid settings JSON" },
+    }
+    normalize_doc(mut doc)
+    if doc.version > VERSION {
+        fail SettingsError {
+            message: "settings version ${doc.version} is newer than supported version ${VERSION}",
+        }
+    }
+    doc
+}
+
+/// Loads settings from disk. A missing file returns built-in defaults without creating anything.
+pub fn load() -> Document needs { std.sys.Fs, std.sys.Env } fails { SettingsError, std.sys.IoError } {
+    let path = settings_path()
+    let exists = std.sys.Fs.exists(path)?
+    if !exists {
+        return defaults()
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind },
+        std.Malformed { .. } => fail SettingsError { message: "settings file is not valid UTF-8" },
+    }
+    decode_document(text)?
+}
+
+/// Validates and atomically writes settings to disk. Returns the written path.
+pub fn save(doc: Document) -> str needs { std.sys.Fs, std.sys.Env } fails { SettingsError, std.sys.IoError } {
+    let owned = doc.clone()
+    normalize_doc(mut owned)
+    validate(owned)?
+    let path = settings_path()
+    let dir = settings_dir()
+    if std.sys.Fs.exists(dir)? {
+        let st = std.sys.Fs.lstat(dir)?
+        if st.kind == .Symlink {
+            fail SettingsError { message: "refusing symlinked r10n settings directory: ${dir}" }
+        }
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    let encoded = encode_document(owned)
+    // `std.sys.Fs.write` writes to a sibling temp file, fsyncs, and atomically renames over `path`.
+    std.sys.Fs.write(path, std.bytes.of_str(encoded))?
+    path
+}
+
+/// Moves `id` to the front of `recent_automations` (deduplicated, max 5) and saves.
+pub fn record_recent(id: str) needs { std.sys.Fs, std.sys.Env } fails { SettingsError, std.sys.IoError } {
+    let trimmed = id.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let doc = load()?
+    let updated: Vec<str> = [trimmed.clone()]
+    for existing in doc.recent_automations {
+        updated.push(existing.clone())
+    }
+    doc.recent_automations = normalize_recent(updated)
+    let _ = save(doc)?
+}
