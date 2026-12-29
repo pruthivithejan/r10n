@@ -1,0 +1,1073 @@
+namespace r10n.tui
+
+/// Interactive state for the guided multi-step automation input page.
+pub struct TaskPageState {
+    pub meta: r10n.registry.AutomationMeta,
+    pub step: u64,
+    pub values: Map<str, str>,
+    pub errors: Map<str, str>,
+    pub profile_issue: str,
+    pub cwd: str,
+    pub prefs: Prefs,
+    pub submitted: bool,
+    pub cancelled: bool,
+    pub editing_path: bool,
+    pub path_picker: Option<PathPickerState>,
+}
+
+/// Messages produced by the guided task page.
+pub enum TaskMsg {
+    NextStep,
+    PrevStep,
+    Submit,
+    Cancel,
+    TypeChar(u32),
+    Backspace,
+    ToggleBool,
+    CycleEnum(i64),
+    SetValue(str),
+    OpenPathPicker,
+    ClosePathPicker,
+    PathAction(PathMsg),
+    SelectStep(u64),
+    Noop,
+}
+
+/// Returns true for widgets that select an existing path via the filesystem browser.
+pub fn is_existing_path_widget(w: r10n.registry.WidgetKind) -> bool {
+    w == .File || w == .Directory || w == .Path
+}
+
+priv fn field_enum_choices(meta_id: str, spec: r10n.registry.FieldSpec, doc: r10n.settings.Document) -> Vec<str> {
+    if meta_id == "email" && spec.name == "smtp_profile" && doc.smtp_profiles.len() > 0 {
+        let names: Vec<str> = []
+        doc.smtp_profiles.for_each { k, _v => names.push(k.clone()) }
+        names.sort()
+        return names
+    }
+    if meta_id == "fill-pdfs" && spec.name == "config_profile" && doc.pdf_profiles.len() > 0 {
+        let names: Vec<str> = []
+        doc.pdf_profiles.for_each { k, _v => names.push(k.clone()) }
+        names.sort()
+        return names
+    }
+    spec.enum_values.clone()
+}
+
+priv fn initial_field_default(
+    meta_id: str,
+    spec: r10n.registry.FieldSpec,
+    doc: r10n.settings.Document,
+) -> str {
+    if meta_id == "email" && spec.name == "smtp_profile" && !doc.active_smtp_profile.is_empty() {
+        return doc.active_smtp_profile.clone()
+    }
+    if meta_id == "fill-pdfs" && spec.name == "config_profile" && !doc.active_pdf_profile.is_empty() {
+        return doc.active_pdf_profile.clone()
+    }
+    if spec.has_default {
+        if spec.default_val.starts_with("r10n-output/") && !doc.output_directory.trim().is_empty() {
+            let rel = spec.default_val["r10n-output/".len()..spec.default_val.len()].clone()
+            return std.path.join(doc.output_directory.trim(), rel)
+        }
+        return spec.default_val.clone()
+    }
+    if spec.kind == .Bool {
+        return "false"
+    }
+    ""
+}
+
+/// Creates a `TaskPageState` seeded with defaults from `meta` and `doc`.
+pub fn new_task_page(
+    meta: r10n.registry.AutomationMeta,
+    doc: r10n.settings.Document,
+    prefs: Prefs,
+    cwd: str,
+) -> TaskPageState {
+    let values: Map<str, str> = Map.new()
+    for i in 0..meta.fields.len() {
+        let spec = meta.fields[i]
+        values.insert(spec.name.clone(), initial_field_default(meta.id, spec, doc))
+    }
+    TaskPageState {
+        meta: meta.clone(),
+        step: 0,
+        values,
+        errors: Map.new(),
+        profile_issue: "",
+        cwd: cwd.clone(),
+        prefs,
+        submitted: false,
+        cancelled: false,
+        editing_path: false,
+        path_picker: .None,
+    }
+}
+
+/// Computes the right-rail width (`0` when `cols < 72`, otherwise clamped to `24..=34`).
+pub fn rail_width_for(cols: u64) -> u64 {
+    if cols < 72 {
+        return 0
+    }
+    let quarter = cols / 4
+    if quarter < 24 {
+        24
+    } else if quarter > 34 {
+        34
+    } else {
+        quarter
+    }
+}
+
+priv fn step_has_error(s: TaskPageState, idx: u64) -> bool {
+    if idx >= s.meta.fields.len() {
+        return false
+    }
+    let spec = s.meta.fields[idx]
+    if s.errors.contains(spec.name) {
+        return true
+    }
+    if spec.widget == .Profile && (!s.meta.setup_hint.is_empty() || !s.profile_issue.is_empty()) {
+        return true
+    }
+    let raw = s.values.lookup(spec.name) ?? ""
+    if raw.is_empty() && spec.required {
+        return true
+    }
+    if !spec.paired_with.is_empty() {
+        let other = s.values.lookup(spec.paired_with) ?? ""
+        if (!other.is_empty()) != (!raw.is_empty()) {
+            return true
+        }
+    }
+    if !raw.is_empty() {
+        let ok = try {
+            let _ = r10n.registry.parse_field_value(spec, raw)?
+            true
+        } catch {
+            r10n.registry.ValidationError { .. } => false,
+        }
+        if !ok {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the status glyph for step `idx`:
+/// `"›"` active, `"!"` invalid/missing, `"·"` skipped optional, `"✓"` valid.
+pub fn step_status(s: TaskPageState, idx: u64) -> str {
+    if idx == s.step {
+        return "›"
+    }
+    if idx >= s.meta.fields.len() {
+        return "·"
+    }
+    let spec = s.meta.fields[idx]
+    if step_has_error(s, idx) {
+        return "!"
+    }
+    let raw = s.values.lookup(spec.name) ?? ""
+    if spec.nullable && raw.is_empty() {
+        return "·"
+    }
+    "✓"
+}
+
+priv fn validate_step_field(spec: r10n.registry.FieldSpec, raw: str, values: Map<str, str>) -> str {
+    if raw.is_empty() && spec.required {
+        return "A value is required."
+    }
+    if !spec.paired_with.is_empty() {
+        let other = values.lookup(spec.paired_with) ?? ""
+        if (!other.is_empty()) != (!raw.is_empty()) {
+            if raw.is_empty() {
+                return "Provide this field too, or go back and skip ${spec.paired_with}."
+            }
+            return "Go back and provide ${spec.paired_with}, or skip both fields."
+        }
+    }
+    if raw.is_empty() && spec.nullable {
+        return ""
+    }
+    if raw.is_empty() && spec.kind != .Str {
+        return "A value is required."
+    }
+    let parsed_res = try {
+        let val = r10n.registry.parse_field_value(spec, raw)?
+        let msg = ""
+        match val {
+            .StrVal(t) => {
+                if spec.min_len > 0 && t.len() < spec.min_len {
+                    msg = "Use at least ${spec.min_len} characters."
+                }
+            },
+            .IntVal(n) => {
+                let f = n.to_f64()
+                if spec.has_exclusive_min && f <= spec.exclusive_min {
+                    msg = "Must be greater than ${spec.exclusive_min}."
+                } else if spec.has_min && f < spec.min_val {
+                    msg = "Must be at least ${spec.min_val}."
+                } else if spec.has_max && f > spec.max_val {
+                    msg = "Must be at most ${spec.max_val}."
+                }
+            },
+            .FloatVal(f) => {
+                if spec.has_exclusive_min && f <= spec.exclusive_min {
+                    msg = "Must be greater than ${spec.exclusive_min}."
+                } else if spec.has_min && f < spec.min_val {
+                    msg = "Must be at least ${spec.min_val}."
+                } else if spec.has_max && f > spec.max_val {
+                    msg = "Must be at most ${spec.max_val}."
+                }
+            },
+            _ => (),
+        }
+        msg
+    } catch {
+        r10n.registry.ValidationError { message } => message,
+    }
+    parsed_res
+}
+
+priv fn collect_setup_notes(s: TaskPageState) -> Vec<str> {
+    let notes: Vec<str> = []
+    if !s.meta.setup_hint.is_empty() {
+        notes.push(r10n.events.safe_text(s.meta.setup_hint))
+        return notes
+    }
+    if !s.profile_issue.is_empty() {
+        notes.push(r10n.events.safe_text(s.profile_issue))
+    }
+    for i in 0..s.meta.fields.len() {
+        let note = s.meta.fields[i].setup_note
+        if !note.is_empty() {
+            notes.push(r10n.events.safe_text(note))
+        }
+    }
+    notes
+}
+
+priv fn remove_last_task_char(s: str) -> str {
+    let n = s.len()
+    if n == 0 {
+        return ""
+    }
+    let cut = s.floor_char_boundary(n - 1)
+    s[0..cut].clone()
+}
+
+/// Applies a `TaskMsg` to `s` (without filesystem access for path picker reloads).
+pub fn update_task_page(mut s: TaskPageState, msg: TaskMsg) -> tui.Action {
+    let n_fields = s.meta.fields.len()
+    match msg {
+        .Cancel => {
+            s.cancelled = true
+            .Quit
+        },
+        .Submit => {
+            if !s.meta.setup_hint.is_empty() {
+                s.cancelled = true
+                return .Quit
+            }
+            let has_err = false
+            for i in 0..n_fields {
+                let spec = s.meta.fields[i]
+                let raw = s.values.lookup(spec.name) ?? ""
+                let err = validate_step_field(spec, raw, s.values)
+                if !err.is_empty() {
+                    s.errors.insert(spec.name.clone(), err)
+                    if !has_err {
+                        s.step = i
+                    }
+                    has_err = true
+                } else {
+                    let _ = s.errors.remove(spec.name)
+                }
+            }
+            if has_err {
+                return .Redraw
+            }
+            s.submitted = true
+            .Quit
+        },
+        .NextStep => {
+            if n_fields == 0 {
+                s.submitted = true
+                return .Quit
+            }
+            if s.step < n_fields {
+                let spec = s.meta.fields[s.step]
+                let raw = s.values.lookup(spec.name) ?? ""
+                let err = validate_step_field(spec, raw, s.values)
+                if !err.is_empty() {
+                    s.errors.insert(spec.name.clone(), err)
+                    return .Redraw
+                }
+                let _ = s.errors.remove(spec.name)
+            }
+            if s.step + 1 < n_fields {
+                s.step += 1
+                s.editing_path = false
+                s.path_picker = .None
+                .Redraw
+            } else {
+                s.submitted = true
+                .Quit
+            }
+        },
+        .PrevStep => {
+            if s.step > 0 {
+                s.step -= 1
+                s.editing_path = false
+                s.path_picker = .None
+            }
+            .Redraw
+        },
+        .SelectStep(idx) => {
+            if idx < n_fields {
+                s.step = idx
+                s.editing_path = false
+                s.path_picker = .None
+            }
+            .Redraw
+        },
+        .ToggleBool => {
+            if s.step < n_fields {
+                let spec = s.meta.fields[s.step]
+                if spec.kind == .Bool {
+                    let cur = std.text.ascii_lower_str(s.values.lookup(spec.name) ?? "false")
+                    let next = if cur == "true" || cur == "yes" || cur == "1" { "false" } else { "true" }
+                    s.values.insert(spec.name.clone(), next)
+                    let _ = s.errors.remove(spec.name)
+                }
+            }
+            .Redraw
+        },
+        .CycleEnum(delta) => {
+            if s.step < n_fields {
+                let spec = s.meta.fields[s.step]
+                if spec.enum_values.len() > 0 {
+                    let cur = s.values.lookup(spec.name) ?? ""
+                    let idx: u64 = 0
+                    for i in 0..spec.enum_values.len() {
+                        if spec.enum_values[i] == cur {
+                            idx = i
+                            break
+                        }
+                    }
+                    let count = spec.enum_values.len().to_i64()
+                    let next_i = ((idx.to_i64() + delta) % count + count) % count
+                    s.values.insert(spec.name.clone(), spec.enum_values[next_i.to_u64()].clone())
+                    let _ = s.errors.remove(spec.name)
+                }
+            }
+            .Redraw
+        },
+        .SetValue(val) => {
+            if s.step < n_fields {
+                let spec = s.meta.fields[s.step]
+                s.values.insert(spec.name.clone(), val.clone())
+                let _ = s.errors.remove(spec.name)
+            }
+            .Redraw
+        },
+        .TypeChar(cp) => {
+            if s.step < n_fields {
+                let spec = s.meta.fields[s.step]
+                let cur = s.values.lookup(spec.name) ?? ""
+                std.text.push_scalar(mut cur, cp)
+                s.values.insert(spec.name.clone(), cur)
+                let _ = s.errors.remove(spec.name)
+            }
+            .Redraw
+        },
+        .Backspace => {
+            if s.step < n_fields {
+                let spec = s.meta.fields[s.step]
+                let cur = s.values.lookup(spec.name) ?? ""
+                if !cur.is_empty() {
+                    s.values.insert(spec.name.clone(), remove_last_task_char(cur))
+                    let _ = s.errors.remove(spec.name)
+                }
+            }
+            .Redraw
+        },
+        .OpenPathPicker => {
+            s.editing_path = true
+            .Redraw
+        },
+        .ClosePathPicker => {
+            s.editing_path = false
+            .Redraw
+        },
+        .PathAction(_) | .Noop => .None,
+    }
+}
+
+/// Renders the guided task page (left form pane + optional right rail when `cols >= 72`).
+pub fn draw_task_page(s: TaskPageState, mut v: tui.View<TaskMsg>) {
+    let vw = v.width().to_u64()
+    let vh = v.height().to_u64()
+    let rw = rail_width_for(vw)
+    let palette = s.prefs.palette
+    let fg = palette_fg(palette)
+    let chrome = palette_chrome(palette)
+    let accent = palette_accent(palette)
+    let on_accent = palette_on_accent(palette)
+    let panel = palette_panel(palette)
+    let surface = palette_surface(palette)
+    let focus = palette_focus()
+    let th = v.theme()
+    let total_steps = s.meta.fields.len()
+    let notes = collect_setup_notes(s)
+
+    v.row(width: .Fill, height: .Fill, background: surface, padding: .x(1), gap: 2) { mut v =>
+        // Left pane
+        v.col(width: .Fill, height: .Fill, gap: 1) { mut v =>
+            v.col(width: .Fill) { mut v =>
+                v.text_untrusted(r10n.events.safe_text(s.meta.title), foreground: fg, bold: true, wrap: true)
+                if !s.meta.description.is_empty() {
+                    v.text_untrusted(r10n.events.safe_text(s.meta.description), foreground: chrome, wrap: true)
+                }
+                if rw == 0 {
+                    for i in 0..notes.len() {
+                        v.text_untrusted(notes[i], foreground: chrome, wrap: true)
+                    }
+                }
+            }
+
+            if !s.meta.setup_hint.is_empty() {
+                v.col(width: .Fill, gap: 1) { mut v =>
+                    v.text("Complete the setup before running.", foreground: fg)
+                    v.text("Enter or Esc to close.", foreground: chrome)
+                }
+            } else if total_steps > 0 && s.step < total_steps {
+                let spec = s.meta.fields[s.step]
+                let cur_val = s.values.lookup(spec.name) ?? ""
+                let step_err = s.errors.lookup(spec.name) ?? ""
+                let opt_tag = if spec.nullable { " (optional)" } else { "" }
+
+                v.col(width: .Fill, border: .LeftThick, border_color: focus, padding: .x(1), gap: 1) { mut v =>
+                    v.text("Step ${s.step + 1}/$total_steps", foreground: fg, bold: true)
+                    v.col(width: .Fill) { mut v =>
+                        v.text_untrusted("${r10n.events.safe_text(spec.title)}$opt_tag", foreground: fg, bold: true)
+                        if !spec.description.is_empty() {
+                            v.text_untrusted(r10n.events.safe_text(spec.description), foreground: chrome, wrap: true)
+                        }
+                    }
+
+                    if spec.kind == .Bool {
+                        let lower = std.text.ascii_lower_str(cur_val)
+                        let is_yes = lower == "true" || lower == "yes" || lower == "1"
+                        v.row(gap: 2) { mut v =>
+                            v.button(
+                                "bool_yes",
+                                "Yes",
+                                TaskMsg.SetValue("true"),
+                                foreground: if is_yes { on_accent } else { fg },
+                                background: if is_yes { accent } else { panel },
+                                bold: is_yes,
+                            )
+                            v.button(
+                                "bool_no",
+                                "No",
+                                TaskMsg.SetValue("false"),
+                                foreground: if !is_yes { on_accent } else { fg },
+                                background: if !is_yes { accent } else { panel },
+                                bold: !is_yes,
+                            )
+                        }
+                    } else if spec.enum_values.len() > 0 {
+                        v.col(width: .Fill) { mut v =>
+                            for i in 0..spec.enum_values.len() {
+                                let opt = spec.enum_values[i]
+                                let selected = opt == cur_val
+                                let prefix = if selected { "❯ " } else { "  " }
+                                v.row(width: .Fill) { mut v =>
+                                    v.text_untrusted(
+                                        "$prefix${sanitize_path_label(opt)}",
+                                        foreground: if selected { focus } else { fg },
+                                        bold: selected,
+                                    )
+                                    v.on_click(TaskMsg.SetValue(opt.clone()))
+                                }
+                            }
+                        }
+                    } else if s.editing_path && s.path_picker is .Some(picker) {
+                        let p_max: u64 = 10
+                        let p_start: u64 = if picker.selected >= p_max { picker.selected + 1 - p_max } else { 0 }
+                        let p_end = if p_start + p_max < picker.entries.len() {
+                            p_start + p_max
+                        } else {
+                            picker.entries.len()
+                        }
+                        v.col(width: .Fill) { mut v =>
+                            v.text_untrusted(sanitize_path_label(picker.current_dir), foreground: chrome, cut: .Left)
+                            for i in p_start..p_end {
+                                let entry = picker.entries[i]
+                                let sel = i == picker.selected
+                                let prefix = if sel { "❯ " } else { "  " }
+                                v.text_untrusted(
+                                    "$prefix${entry.label}",
+                                    foreground: if sel { focus } else if entry.is_dir { accent } else { fg },
+                                    bold: sel,
+                                )
+                            }
+                            if !picker.issue.is_empty() {
+                                v.text_untrusted(picker.issue, foreground: th.danger.foreground)
+                            }
+                        }
+                    } else {
+                        let display = if cur_val.is_empty() { "(empty)" } else { sanitize_path_label(cur_val) }
+                        let is_placeholder = cur_val.is_empty()
+                        v.input_box(
+                            "step_input",
+                            display,
+                            foreground: fg,
+                            placeholder_color: chrome,
+                            border: .Single,
+                            border_color: focus,
+                            padding: .x(1),
+                            is_placeholder: is_placeholder,
+                        )
+                    }
+
+                    if !step_err.is_empty() {
+                        v.text_untrusted("! ${r10n.events.safe_text(step_err)}", foreground: th.danger.foreground, wrap: true)
+                    }
+                }
+
+                let nav_hint = if s.step == 0 {
+                    "Enter next · Esc cancel"
+                } else {
+                    "Shift+Tab back · Enter next · Esc cancel"
+                }
+                v.text(nav_hint, foreground: chrome)
+            }
+        }
+
+        // Right rail (only when viewport width >= 72)
+        if rw > 0 {
+            let inner_rw = if rw > 2 { rw - 2 } else { 1 }
+            v.col(width: .fixed(rw.to_u16()), height: .Fill, padding: .x(1), gap: 1) { mut v =>
+                v.col(width: .Fill) { mut v =>
+                    v.text(hatch_line(inner_rw, 0), foreground: accent)
+                    v.text("r10n", foreground: fg, bold: true)
+                    v.text(hatch_line(inner_rw, 1), foreground: accent)
+                    let loc = if s.cwd.is_empty() { "" } else { " · ${sanitize_path_label(s.cwd)}" }
+                    let ver_line = ui.tokens.fit("v${r10n.version.VERSION}$loc", inner_rw, .Right)
+                    v.text_untrusted(ver_line, foreground: chrome)
+                }
+
+                if notes.len() > 0 {
+                    v.col(width: .Fill) { mut v =>
+                        v.text("Setup", foreground: fg, bold: true)
+                        for i in 0..notes.len() {
+                            v.text_untrusted(notes[i], foreground: chrome, wrap: true)
+                        }
+                    }
+                }
+
+                let missing: u64 = 0
+                for i in 0..total_steps {
+                    if step_has_error(s, i) {
+                        missing += 1
+                    }
+                }
+                let status_label = if missing > 0 {
+                    "$missing needed · ! missing"
+                } else {
+                    "Inputs ready"
+                }
+                v.col(width: .Fill) { mut v =>
+                    v.text("Steps", foreground: fg, bold: true)
+                    v.text(status_label, foreground: chrome)
+                    let avail: u64 = if vh > 12 { vh - 12 } else { 4 }
+                    let start: u64 = if s.step >= avail / 2 {
+                        let cand = s.step - avail / 2
+                        if total_steps > avail && cand > total_steps - avail {
+                            total_steps - avail
+                        } else {
+                            cand
+                        }
+                    } else {
+                        0
+                    }
+                    let end = if start + avail < total_steps { start + avail } else { total_steps }
+                    for i in start..end {
+                        let spec = s.meta.fields[i]
+                        let icon = step_status(s, i)
+                        let active = i == s.step
+                        let line = ui.tokens.fit("$icon ${i + 1}. ${r10n.events.safe_text(spec.title)}", inner_rw, .Right)
+                        v.row(width: .Fill) { mut v =>
+                            v.text_untrusted(line, foreground: if active { fg } else { chrome }, bold: active)
+                            v.on_click(TaskMsg.SelectStep(i))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn build_payload_from_values(
+    meta: r10n.registry.AutomationMeta,
+    values: Map<str, str>,
+    doc: r10n.settings.Document,
+) -> Option<Map<str, r10n.registry.FieldValue>> {
+    let raw: Map<str, r10n.registry.FieldValue> = Map.new()
+    for i in 0..meta.fields.len() {
+        let spec = meta.fields[i]
+        let text = values.lookup(spec.name) ?? ""
+        let val = try {
+            r10n.registry.parse_field_value(spec, text)?
+        } catch {
+            r10n.registry.ValidationError { .. } => return .None,
+        }
+        raw.insert(spec.name.clone(), val)
+    }
+    try {
+        .Some(r10n.registry.validate_payload(meta, raw, doc)?)
+    } catch {
+        r10n.registry.ValidationError { .. } => .None,
+    }
+}
+
+priv fn collect_inputs_accessible(
+    meta: r10n.registry.AutomationMeta,
+    doc: r10n.settings.Document,
+    prefs: Prefs,
+) -> Option<Map<str, r10n.registry.FieldValue>> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, r10n.secrets.SecretStore } {
+    write_err("${r10n.brand.banner(true)}\n")
+    write_err("${r10n.events.safe_text(meta.title)} — ${r10n.events.safe_text(meta.description)}\n")
+    if !meta.setup_hint.is_empty() {
+        write_err("${r10n.events.safe_text(meta.setup_hint)}\n")
+        return .None
+    }
+    let _ = prefs
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    let reader = LineReader.new()
+    let values: Map<str, str> = Map.new()
+    for i in 0..meta.fields.len() {
+        let spec = meta.fields[i]
+        values.insert(spec.name.clone(), initial_field_default(meta.id, spec, doc))
+    }
+    let idx: u64 = 0
+    while idx < meta.fields.len() {
+        let spec = meta.fields[idx]
+        write_err("\nStep ${idx + 1}/${meta.fields.len()}\n")
+        if !spec.setup_note.is_empty() {
+            write_err("${r10n.events.safe_text(spec.setup_note)}\n")
+        }
+        if is_existing_path_widget(spec.widget) {
+            let def_val = values.lookup(spec.name) ?? ""
+            let picked = prompt_path_accessible(
+                spec.title,
+                spec.description,
+                cwd,
+                spec.widget,
+                spec.extensions,
+                spec.nullable,
+                def_val,
+                spec.allow_missing_default,
+                mut reader,
+            )
+            match picked {
+                .None => return .None,
+                .Some(p) if p == PATH_BACK => {
+                    if idx > 0 { idx -= 1 }
+                    continue
+                },
+                .Some(p) => {
+                    let pair_err = if !spec.paired_with.is_empty() {
+                        let other_seen = false
+                        for j in 0..idx {
+                            if meta.fields[j].name == spec.paired_with {
+                                other_seen = true
+                                break
+                            }
+                        }
+                        if other_seen {
+                            let other_val = values.lookup(spec.paired_with) ?? ""
+                            if (!other_val.is_empty()) != (!p.is_empty()) {
+                                if p.is_empty() {
+                                    "Choose this file or go back and skip ${spec.paired_with}."
+                                } else {
+                                    "Go back and choose ${spec.paired_with}, or skip both files."
+                                }
+                            } else {
+                                ""
+                            }
+                        } else {
+                            ""
+                        }
+                    } else {
+                        ""
+                    }
+                    if !pair_err.is_empty() {
+                        write_err("$pair_err\n")
+                        continue
+                    }
+                    values.insert(spec.name.clone(), p)
+                    idx += 1
+                    continue
+                },
+            }
+        }
+
+        write_err("${r10n.events.safe_text(spec.title)}\n")
+        if !spec.description.is_empty() {
+            write_err("${r10n.events.safe_text(spec.description)}\n")
+        }
+        let choices = field_enum_choices(meta.id, spec, doc)
+        let cur_val = values.lookup(spec.name) ?? ""
+        if spec.kind == .Bool {
+            let lower = std.text.ascii_lower_str(cur_val)
+            let def_yes = lower == "true" || lower == "yes" || lower == "1"
+            let def_label = if def_yes { "yes" } else { "no" }
+            let answered = false
+            while !answered {
+                let line_opt = prompt_line_with(mut reader, "Yes or no [$def_label] (b back, q cancel): ")
+                let .Some(raw) = line_opt else { return .None }
+                let t = std.text.ascii_lower_str(raw.trim())
+                match t {
+                    "" => {
+                        values.insert(spec.name.clone(), if def_yes { "true" } else { "false" })
+                        answered = true
+                    },
+                    "q" => return .None,
+                    "b" => {
+                        if idx > 0 { idx -= 1 }
+                        answered = true
+                    },
+                    "y" | "yes" | "true" | "1" => {
+                        values.insert(spec.name.clone(), "true")
+                        answered = true
+                    },
+                    "n" | "no" | "false" | "0" => {
+                        values.insert(spec.name.clone(), "false")
+                        answered = true
+                    },
+                    _ => write_err("Enter yes or no.\n"),
+                }
+            }
+            if answered {
+                let cur_spec = meta.fields[idx]
+                if cur_spec.name == spec.name {
+                    idx += 1
+                }
+            }
+            continue
+        }
+
+        if choices.len() > 0 {
+            for c_idx in 0..choices.len() {
+                write_err("${c_idx + 1}. ${sanitize_path_label(choices[c_idx])}\n")
+            }
+            let picked = false
+            let went_back = false
+            while !picked && !went_back {
+                let prompt = if !cur_val.is_empty() {
+                    "Choose a number [Enter keeps ${sanitize_path_label(cur_val)}] (b back, q cancel): "
+                } else {
+                    "Choose a number (b back, q cancel): "
+                }
+                let line_opt = prompt_line_with(mut reader, prompt)
+                let .Some(raw) = line_opt else { return .None }
+                let t = raw.trim()
+                if t == "q" { return .None }
+                if t == "b" {
+                    went_back = true
+                    break
+                }
+                if t.is_empty() && !cur_val.is_empty() {
+                    picked = true
+                    break
+                }
+                let num = try {
+                    std.num.parse_u64(t)?
+                } catch {
+                    std.Malformed { .. } => 0u64,
+                    std.Overflow { .. } => 0u64,
+                }
+                if num < 1 || num > choices.len() {
+                    write_err("Choose a number from the list.\n")
+                } else {
+                    values.insert(spec.name.clone(), choices[num - 1].clone())
+                    picked = true
+                }
+            }
+            if went_back {
+                if idx > 0 { idx -= 1 }
+                continue
+            }
+            if spec.widget == .Profile {
+                let issue = r10n.registry.profile_issue(meta.id, values.lookup(spec.name) ?? "", doc)
+                if !issue.is_empty() {
+                    write_err("${r10n.events.safe_text(issue)}\n")
+                    return .None
+                }
+            }
+            idx += 1
+            continue
+        }
+
+        let got_valid = false
+        let went_back = false
+        while !got_valid && !went_back {
+            if !cur_val.is_empty() {
+                write_err("Press Enter to keep ${sanitize_path_label(cur_val)}.\n")
+            }
+            let line_opt = prompt_line_with(mut reader, "> ")
+            let .Some(raw) = line_opt else { return .None }
+            let t = raw.trim()
+            if t == "q" { return .None }
+            if t == "b" {
+                went_back = true
+                break
+            }
+            let candidate = if t.is_empty() { cur_val.clone() } else { t }
+            let err = validate_step_field(spec, candidate, values)
+            if !err.is_empty() {
+                write_err("$err\n")
+            } else {
+                values.insert(spec.name.clone(), candidate)
+                got_valid = true
+            }
+        }
+        if went_back {
+            if idx > 0 { idx -= 1 }
+            continue
+        }
+        if spec.widget == .Profile {
+            let issue = r10n.registry.profile_issue(meta.id, values.lookup(spec.name) ?? "", doc)
+            if !issue.is_empty() {
+                write_err("${r10n.events.safe_text(issue)}\n")
+                return .None
+            }
+        }
+        idx += 1
+    }
+
+    build_payload_from_values(meta, values, doc)
+}
+
+priv fn handle_task_key(
+    mut s: TaskPageState,
+    ev: terminal.Event,
+) -> tui.Action needs { std.sys.Fs } {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE {
+        return .None
+    }
+    let m = mods & (terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER)
+    let is_ctrl = (m & terminal.MOD_CTRL) != 0
+    if (is_ctrl && (code == 99u32 || code == 67u32)) || code == terminal.KEY_ESCAPE {
+        return update_task_page(mut s, .Cancel)
+    }
+    if !s.meta.setup_hint.is_empty() {
+        if code == terminal.KEY_ENTER {
+            return update_task_page(mut s, .Cancel)
+        }
+        return .None
+    }
+    if s.editing_path {
+        if s.path_picker is .Some(p_ref) {
+            let picker = p_ref.clone()
+            if code == terminal.KEY_UP || code == 107u32 {
+                let _ = update_path_picker(mut picker, .MoveUp)
+                s.path_picker = .Some(picker)
+                return .Redraw
+            }
+            if code == terminal.KEY_DOWN || code == 106u32 {
+                let _ = update_path_picker(mut picker, .MoveDown)
+                s.path_picker = .Some(picker)
+                return .Redraw
+            }
+            if code == terminal.KEY_LEFT || code == 104u32 {
+                let _ = update_path_picker(mut picker, .Parent)
+                s.path_picker = .Some(picker)
+                return .Redraw
+            }
+            if code == 46u32 {
+                let _ = update_path_picker(mut picker, .ToggleHidden)
+                s.path_picker = .Some(picker)
+                return .Redraw
+            }
+            if code == terminal.KEY_TAB && (m & terminal.MOD_SHIFT) != 0 {
+                return update_task_page(mut s, .PrevStep)
+            }
+            if code == terminal.KEY_ENTER || code == terminal.KEY_RIGHT || code == 108u32 {
+                let chosen = update_path_picker(mut picker, .Choose(picker.selected))
+                s.path_picker = .Some(picker)
+                if chosen is .Some(path) {
+                    let spec = s.meta.fields[s.step]
+                    let err = validate_existing_path(
+                        path,
+                        spec.widget,
+                        spec.extensions,
+                        spec.nullable,
+                        initial_field_default(s.meta.id, spec, r10n.settings.defaults()),
+                        spec.allow_missing_default,
+                    )
+                    if !err.is_empty() {
+                        s.errors.insert(spec.name.clone(), err)
+                        return .Redraw
+                    }
+                    s.values.insert(spec.name.clone(), path)
+                    let _ = s.errors.remove(spec.name)
+                    return update_task_page(mut s, .NextStep)
+                }
+                return .Redraw
+            }
+        }
+        return .None
+    }
+    if code == terminal.KEY_TAB && (m & terminal.MOD_SHIFT) != 0 {
+        return update_task_page(mut s, .PrevStep)
+    }
+    if code == terminal.KEY_ENTER {
+        return update_task_page(mut s, .NextStep)
+    }
+    if s.step < s.meta.fields.len() {
+        let spec = s.meta.fields[s.step]
+        if spec.kind == .Bool {
+            if code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT || code == 32u32 || code == terminal.KEY_TAB {
+                return update_task_page(mut s, .ToggleBool)
+            }
+            if code == 121u32 || code == 89u32 {
+                return update_task_page(mut s, .SetValue("true"))
+            }
+            if code == 110u32 || code == 78u32 {
+                return update_task_page(mut s, .SetValue("false"))
+            }
+            return .None
+        }
+        if spec.enum_values.len() > 0 {
+            if code == terminal.KEY_UP || code == terminal.KEY_LEFT {
+                return update_task_page(mut s, .CycleEnum(-1i64))
+            }
+            if code == terminal.KEY_DOWN || code == terminal.KEY_RIGHT || code == terminal.KEY_TAB {
+                return update_task_page(mut s, .CycleEnum(1i64))
+            }
+            return .None
+        }
+        if code == terminal.KEY_BACKSPACE {
+            return update_task_page(mut s, .Backspace)
+        }
+        if (m == 0 || m == terminal.MOD_SHIFT) && code >= 32u32 && code < 127u32 {
+            return update_task_page(mut s, .TypeChar(code))
+        }
+    }
+    .None
+}
+
+priv fn sync_step_path_picker(
+    mut st: TaskPageState,
+    prev_step: u64,
+    start_dir: str,
+) needs { std.sys.Fs } {
+    if st.step != prev_step && st.step < st.meta.fields.len() {
+        let sp = st.meta.fields[st.step]
+        if is_existing_path_widget(sp.widget) {
+            let def_v = st.values.lookup(sp.name) ?? ""
+            st.path_picker = .Some(new_path_picker(start_dir, sp.widget, sp.extensions, sp.nullable, def_v))
+            st.editing_path = true
+        }
+    }
+}
+
+/// Collects and validates automation inputs interactively (full-screen `pkg/tui` or accessible prompt).
+pub fn collect_inputs(
+    meta: r10n.registry.AutomationMeta,
+    doc: r10n.settings.Document,
+    prefs: Prefs,
+) -> Option<Map<str, r10n.registry.FieldValue>> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, r10n.secrets.SecretStore, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    if prefs.accessible {
+        return collect_inputs_accessible(meta, doc, prefs)
+    }
+    let cwd = current_location()
+    let start_dir = std.sys.Env.var("PWD") ?? "."
+    let state = new_task_page(meta, doc, prefs, cwd)
+    // Seed profile issue check up front if the automation uses a profile field.
+    for i in 0..meta.fields.len() {
+        let spec = meta.fields[i]
+        if spec.widget == .Profile {
+            let p_name = state.values.lookup(spec.name) ?? ""
+            state.profile_issue = r10n.registry.profile_issue(meta.id, p_name, doc)
+            break
+        }
+    }
+    // Initialize path picker if step 0 is an existing-path field.
+    if state.meta.fields.len() > 0 && is_existing_path_widget(state.meta.fields[0].widget) {
+        let s0 = state.meta.fields[0]
+        let def0 = state.values.lookup(s0.name) ?? ""
+        state.path_picker = .Some(new_path_picker(start_dir, s0.widget, s0.extensions, s0.nullable, def0))
+        state.editing_path = true
+    }
+
+    let config = tui.RunConfig { alt_screen: true, mouse: true, kitty: true, title: meta.title.clone() }
+    let caps = terminal.caps_from_env()
+    let host = tui.open_host(config)
+    defer { let _ = host.close() }
+    let ws = host.size()
+    let init_cols = if ws.ws_col > 0 { ws.ws_col } else { 80u16 }
+    let init_rows = if ws.ws_row > 0 { ws.ws_row } else { 24u16 }
+    let rt = tui.Runtime.new<TaskMsg>(init_cols, init_rows, palette_to_ui_theme(prefs.palette), caps, config)
+    rt.set_theme(r10n_tui_theme(prefs.palette, caps.color))
+    rt.note_host_size(ws)
+    let wch = terminal.WakeChannel.open()
+    defer wch.close()
+    let scratch: [u8; 256] = [0; 256]
+    let events: Vec<terminal.Event> = []
+    let running = true
+    while running {
+        let _ = rt.render(host.now()) { mut v => draw_task_page(state, mut v) }
+        let _ = rt.flush(mut host)
+        let ready = rt.poll_host(mut host, wch, rt.keys.deadline, mut scratch)
+        if ready < 0 {
+            break
+        }
+        events.clear()
+        rt.step_bytes([], host.now(), mut events)
+        for ei in 0..events.len() {
+            let ev = events[ei]
+            let prev_step = state.step
+            let act = handle_task_key(mut state, ev)
+            sync_step_path_picker(mut state, prev_step, start_dir)
+            if act == .Quit {
+                running = false
+                break
+            }
+            if rt.route_event(ev) is .Some(msg_idx) {
+                let mi = msg_idx.to_u64()
+                if mi < rt.view.msgs.len() {
+                    let prev_m = state.step
+                    let m_act = update_task_page(mut state, rt.view.msgs[mi].clone())
+                    sync_step_path_picker(mut state, prev_m, start_dir)
+                    if m_act == .Quit {
+                        running = false
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if !state.submitted || state.cancelled {
+        return .None
+    }
+    // Check profile issue for final selected profile.
+    for i in 0..state.meta.fields.len() {
+        let spec = state.meta.fields[i]
+        if spec.widget == .Profile {
+            let issue = r10n.registry.profile_issue(state.meta.id, state.values.lookup(spec.name) ?? "", doc)
+            if !issue.is_empty() {
+                write_err("${r10n.events.safe_text(issue)}\n")
+                return .None
+            }
+        }
+    }
+    build_payload_from_values(state.meta, state.values, doc)
+}
