@@ -59,7 +59,7 @@ test "router version status and list json" {
         std.sys.Env.Test.set("R10N_CONFIG_DIR", "/cfg/r10n")
         assert run(["--version"]) == 0u8
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out == "r10n, version 0.18.0\n"
+        assert out == "r10n, version ${r10n.version.VERSION}\n"
 
         std.sys.Stdio.Capture.clear_stdout()
         assert run(["status", "--json"]) == 0u8

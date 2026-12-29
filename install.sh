@@ -16,7 +16,7 @@ Usage:
   install.sh [--version <tag>] [--install-dir <path>]
 
 Options:
-  --version      Release tag to install (for example: v0.18.0 or 0.18.0)
+  --version      Release tag to install (for example: v0.19.0 or 0.19.0)
   --install-dir  Install directory (default: ~/.local/bin)
   -h, --help     Show this help message
 

@@ -45,7 +45,7 @@ the native `r10n` binary into `~/.local/bin/r10n` by default.
 Install a specific version:
 
 ```bash
-sh install.sh --version v0.18.0
+sh install.sh --version v0.19.0
 ```
 
 Install to a custom directory:
