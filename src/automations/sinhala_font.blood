@@ -1,0 +1,866 @@
+namespace r10n.automations.sinhala_font
+
+/// Expected visual-order glyph names for a Unicode Sinhala sample.
+pub struct ShapingCheck {
+    pub text: str,
+    pub glyphs: Vec<str>,
+}
+
+/// Reviewed Unicode assignments, advance corrections, and shaping checks.
+pub struct FontMapping {
+    pub cmap: Map<str, str>,
+    pub advance_widths: Map<str, u16>,
+    pub checks: Vec<ShapingCheck>,
+}
+
+/// One glyph returned by HarfBuzz shaping.
+@derive(std.Eq)
+pub struct ShapedGlyph {
+    pub name: str,
+    pub cluster: u64,
+    pub x_advance: i64,
+    pub y_advance: i64,
+    pub x_offset: i64,
+    pub y_offset: i64,
+}
+
+/// Error raised when HarfBuzz shaping fails.
+@derive(std.Eq)
+pub struct ShaperError {
+    pub message: str,
+}
+
+impl std.Show for ShaperError {
+    fn show(e: ShaperError, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+/// Text shaping backend service (implemented via `hb-shape` in `Shaper.Live`).
+pub service Shaper {
+    fn shape(font_path: str, text: str) -> Vec<ShapedGlyph> fails { ShaperError }
+}
+
+/// Parses `hb-shape --output-format=json` output into `Vec<ShapedGlyph>`.
+pub fn parse_hb_shape_json(raw_json: str) -> Vec<ShapedGlyph> fails { ShaperError } {
+    let val = try {
+        std.json.Value.parse(raw_json.trim())?
+    } catch {
+        std.json.Bad { .. } => fail ShaperError { message: "failed to parse hb-shape JSON output" },
+    }
+    let .List { items } = val else {
+        fail ShaperError { message: "expected JSON array from hb-shape" }
+    }
+    let out: Vec<ShapedGlyph> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let item = items[i]
+        let .Some(g_val) = item.get_view("g") else {
+            fail ShaperError { message: "hb-shape entry missing 'g' glyph name" }
+        }
+        let .Some(g_name) = g_val.as_str() else {
+            fail ShaperError { message: "hb-shape entry 'g' is not a string" }
+        }
+        let cluster = match item.get_view("cl") {
+            .Some(v) => v.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        let ax = match item.get_view("ax") {
+            .Some(v) => v.as_i64() ?? 0i64,
+            .None => 0i64,
+        }
+        let ay = match item.get_view("ay") {
+            .Some(v) => v.as_i64() ?? 0i64,
+            .None => 0i64,
+        }
+        let dx = match item.get_view("dx") {
+            .Some(v) => v.as_i64() ?? 0i64,
+            .None => 0i64,
+        }
+        let dy = match item.get_view("dy") {
+            .Some(v) => v.as_i64() ?? 0i64,
+            .None => 0i64,
+        }
+        out.push(ShapedGlyph {
+            name: g_name,
+            cluster,
+            x_advance: ax,
+            y_advance: ay,
+            x_offset: dx,
+            y_offset: dy,
+        })
+    }
+    out
+}
+
+/// Live HarfBuzz shaper invoking `hb-shape`.
+/// Automatically decodes WOFF2 fonts to a temporary SFNT file so both TTF and WOFF2 are verified.
+pub layer Shaper.Live: Shaper needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn shape(font_path: str, text: str) -> Vec<ShapedGlyph> fails { ShaperError } {
+        let .Some(hb_path) = r10n.deps.find_tool("hb-shape") else {
+            fail ShaperError { message: "hb-shape not found on PATH; install HarfBuzz to verify Sinhala shaping" }
+        }
+        let raw_bytes = try {
+            std.sys.Fs.read(font_path)?
+        } catch {
+            e => fail ShaperError { message: "could not read font '${font_path}': ${std.text.show(e.kind)}" },
+        }
+        let tmp_path = ""
+        let target_path = if woff2_is_magic(raw_bytes.view_of()) {
+            let decoded = try {
+                woff2_decode(raw_bytes.view_of())?
+            } catch {
+                fe => fail ShaperError { message: "could not decode WOFF2 '${font_path}': ${fe.message}" },
+            }
+            let parent = try {
+                std.path.parent_in(std.path.host_flavor(), font_path)?
+            } catch {
+                std.NotFound { .. } => ".",
+            }
+            let tp = std.path.join(parent, ".r10n-woff2-check.ttf")
+            try {
+                std.sys.Fs.write(tp, decoded)?
+            } catch {
+                e => fail ShaperError { message: "could not write temporary SFNT for WOFF2 check: ${std.text.show(e.kind)}" },
+            }
+            tmp_path = tp.clone()
+            tp
+        } else {
+            font_path.clone()
+        }
+
+        let cmd = std.sys.command(hb_path)
+        cmd.args = [
+            "--output-format=json",
+            "--script=sinh",
+            "--language=si",
+            "--direction=ltr",
+            target_path,
+            text.clone(),
+        ]
+        let run_res: Result<std.sys.Output, str> = try {
+            Result.Ok(std.sys.Process.run(cmd)?)
+        } catch {
+            std.sys.IoError { kind, .. } => Result.Err("failed to execute hb-shape: ${std.text.show(kind)}"),
+            std.sys.Nonzero { output } => Result.Err("hb-shape failed: ${output.stderr.trim()}"),
+        }
+        if !tmp_path.is_empty() {
+            let _rm = try {
+                std.sys.Fs.remove(tmp_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        let output = match run_res {
+            .Ok(o) => o,
+            .Err(msg) => fail ShaperError { message: msg },
+        }
+        parse_hb_shape_json(output.stdout)?
+    }
+}
+
+/// Deterministic stub shaper returning no glyphs (for unit tests without `hb-shape`).
+pub layer Shaper.Stub: Shaper {
+    fn shape(_font_path: str, _text: str) -> Vec<ShapedGlyph> fails { ShaperError } {
+        []
+    }
+}
+
+/// Returns true if `cp` is in the Unicode Sinhala block (`U+0D80..=U+0DFF`).
+pub fn is_sinhala_cp(cp: u32) -> bool {
+    cp >= 0x0D80u32 && cp <= 0x0DFFu32
+}
+
+/// Returns true if `cp` is Sinhala, ZWNJ (`U+200C`), ZWJ (`U+200D`), space (`U+0020`), or dotted circle (`U+25CC`).
+pub fn is_supported_cp(cp: u32) -> bool {
+    is_sinhala_cp(cp) ||
+    cp == 0x200Cu32 ||
+    cp == 0x200Du32 ||
+    cp == 0x0020u32 ||
+    cp == 0x25CCu32
+}
+
+/// Formats a Unicode scalar value as `U+XXXX` (uppercase hex, minimum 4 digits).
+pub fn format_unicode_key(cp: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(6u64)
+    b.push_str("U+")
+    b.push_hex(cp.to_u64(), 4u64, .Upper)
+    b.to_str() catch { std.Malformed { .. } => "U+0000" }
+}
+
+priv fn sh_hex_upper_digit(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Strictly parses a `U+XXXX` codepoint key (exactly 4 uppercase hex digits).
+pub fn parse_unicode_key(key: str) -> u32 fails { FontError } {
+    if key.len() != 6u64 || key.byte(0) != 85u8 || key.byte(1) != 43u8 {
+        fail FontError {
+            message: "Unsupported code point '${key}'. Use U+XXXX in the Sinhala range or a supported shared character",
+        }
+    }
+    let val: u32 = 0u32
+    for i in 2..6u64 {
+        let .Some(d) = sh_hex_upper_digit(key.byte(i)) else {
+            fail FontError {
+                message: "Unsupported code point '${key}'. Use U+XXXX in the Sinhala range or a supported shared character",
+            }
+        }
+        val = (val << 4) | d
+    }
+    val
+}
+
+priv fn sh_strip_bom(s: str) -> str {
+    if s.len() >= 3u64 && s.byte(0) == 0xEFu8 && s.byte(1) == 0xBBu8 && s.byte(2) == 0xBFu8 {
+        s[3..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Strictly parses and validates a Sinhala font mapping JSON document against known glyph names.
+pub fn parse_and_validate_mapping(raw_json: str, known_glyphs: Set<str>) -> FontMapping fails { FontError } {
+    let cleaned = sh_strip_bom(raw_json)
+    let root = try {
+        std.json.Value.parse(cleaned)?
+    } catch {
+        std.json.Bad { .. } => fail FontError { message: "Invalid JSON in mapping file" },
+    }
+    let .Object { keys, values } = root else {
+        fail FontError { message: "Mapping file must be a JSON object" }
+    }
+
+    let cmap_val: Option<std.json.Value> = .None
+    let aw_val: Option<std.json.Value> = .None
+    let checks_val: Option<std.json.Value> = .None
+    for i in 0..keys.len() {
+        let k = keys[i]
+        match k {
+            "cmap" => cmap_val = .Some(values[i].clone()),
+            "advance_widths" => aw_val = .Some(values[i].clone()),
+            "checks" => checks_val = .Some(values[i].clone()),
+            _ => fail FontError { message: "Unexpected field '${k}' in mapping file" },
+        }
+    }
+
+    let .Some(cv) = cmap_val else {
+        fail FontError { message: "Mapping file is missing required 'cmap' field" }
+    }
+    let .Object { keys: ckeys, values: cvals } = cv else {
+        fail FontError { message: "'cmap' must be a JSON object" }
+    }
+    if ckeys.len() == 0u64 {
+        fail FontError { message: "'cmap' must contain at least one mapping" }
+    }
+    let cmap: Map<str, str> = Map.new()
+    let has_sinhala = false
+    for i in 0..ckeys.len() {
+        let key = ckeys[i]
+        let cp = parse_unicode_key(key)?
+        if !is_supported_cp(cp) {
+            fail FontError {
+                message: "Unsupported code point '${key}'. Use U+XXXX in the Sinhala range or a supported shared character",
+            }
+        }
+        let .Some(gname) = cvals[i].as_str() else {
+            fail FontError { message: "Mapping value for '${key}' must be a string glyph name" }
+        }
+        if gname == ".notdef" || !known_glyphs.contains(gname) {
+            fail FontError {
+                message: "Mapping for ${key} refers to unknown glyph '${gname}'. Use the glyph names in specimen.html",
+            }
+        }
+        if is_sinhala_cp(cp) {
+            has_sinhala = true
+        }
+        cmap.insert(key.clone(), gname)
+    }
+    if !has_sinhala {
+        fail FontError { message: "Map at least one Sinhala code point in cmap" }
+    }
+
+    let advance_widths: Map<str, u16> = Map.new()
+    if aw_val is .Some(av) {
+        let .Object { keys: akeys, values: avals } = av else {
+            fail FontError { message: "'advance_widths' must be a JSON object" }
+        }
+        for i in 0..akeys.len() {
+            let gname = akeys[i]
+            if gname == ".notdef" || !known_glyphs.contains(gname) {
+                fail FontError { message: "Advance width refers to unknown glyph '${gname}'" }
+            }
+            let .Some(w) = avals[i].as_i64() else {
+                fail FontError { message: "Advance width for '${gname}' must be an integer" }
+            }
+            if w < 0i64 || w > 65535i64 {
+                fail FontError { message: "Advance width for '${gname}' must be between 0 and 65535" }
+            }
+            advance_widths.insert(gname.clone(), w.to_u16())
+        }
+    }
+
+    let .Some(chv) = checks_val else {
+        fail FontError { message: "Mapping file is missing required 'checks' field" }
+    }
+    let .List { items: ch_items } = chv else {
+        fail FontError { message: "'checks' must be a JSON array" }
+    }
+    if ch_items.len() == 0u64 {
+        fail FontError { message: "'checks' must contain at least one shaping check" }
+    }
+    let checks: Vec<ShapingCheck> = Vec.with_capacity(ch_items.len())
+    for i in 0..ch_items.len() {
+        let .Object { keys: ikeys, values: ivals } = ch_items[i] else {
+            fail FontError { message: "Shaping check #${i + 1u64} must be a JSON object" }
+        }
+        let text_opt: Option<str> = .None
+        let glyphs_opt: Option<Vec<str>> = .None
+        for j in 0..ikeys.len() {
+            let fk = ikeys[j]
+            match fk {
+                "text" => {
+                    let .Some(ts) = ivals[j].as_str() else {
+                        fail FontError { message: "Shaping check #${i + 1u64} 'text' must be a string" }
+                    }
+                    text_opt = .Some(ts)
+                },
+                "glyphs" => {
+                    let .List { items: gitems } = ivals[j] else {
+                        fail FontError { message: "Shaping check #${i + 1u64} 'glyphs' must be an array of strings" }
+                    }
+                    let gs: Vec<str> = Vec.with_capacity(gitems.len())
+                    for k in 0..gitems.len() {
+                        let .Some(gs_item) = gitems[k].as_str() else {
+                            fail FontError { message: "Shaping check #${i + 1u64} 'glyphs' entries must be strings" }
+                        }
+                        gs.push(gs_item)
+                    }
+                    glyphs_opt = .Some(gs)
+                },
+                _ => fail FontError { message: "Unexpected field '${fk}' in shaping check #${i + 1u64}" },
+            }
+        }
+        let .Some(text) = text_opt else {
+            fail FontError { message: "Shaping check #${i + 1u64} missing 'text'" }
+        }
+        let .Some(glyphs) = glyphs_opt else {
+            fail FontError { message: "Shaping check #${i + 1u64} missing 'glyphs'" }
+        }
+        if text.is_empty() || glyphs.is_empty() {
+            fail FontError { message: "Shaping check #${i + 1u64} must have non-empty 'text' and 'glyphs'" }
+        }
+        checks.push(ShapingCheck { text, glyphs })
+    }
+
+    FontMapping { cmap, advance_widths, checks }
+}
+
+priv fn sh_html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#x27;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn sh_fmt_view_box_num(v: f64) -> str {
+    let r = std.f64.round(v)
+    if std.f64.abs(v - r) < 0.005 {
+        "${r.to_i64()}"
+    } else {
+        let scaled = std.f64.round(v * 100.0).to_i64()
+        let neg = scaled < 0i64
+        let abs_v = if neg { -scaled } else { scaled }.to_u64()
+        let whole = abs_v / 100u64
+        let frac = abs_v % 100u64
+        let out = if neg { "-${whole}." } else { "${whole}." }
+        if frac < 10u64 {
+            out.push("0${frac}")
+        } else {
+            out.push("${frac}")
+        }
+        out
+    }
+}
+
+priv fn sh_css_escape(family: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(family.len())
+    for i in 0..family.len() {
+        let b = family.byte(i)
+        if b == 34u8 || b == 92u8 || b < 0x20u8 || b == 0x7Fu8 {
+            out.push_byte(92u8)
+            out.push_hex(b.to_u64(), 1u64, .Lower)
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "Sinhala Unicode" }
+}
+
+priv fn sh_format_legacy_cp(cp: u32) -> str {
+    let key = format_unicode_key(cp)
+    if cp >= 32u32 && cp <= 126u32 {
+        let ch = std.bytes.Bytes.new()
+        let _w = ch.push_scalar(cp)
+        let s = ch.to_str() catch { std.Malformed { .. } => "" }
+        "${key} '${s}'"
+    } else {
+        key
+    }
+}
+
+/// Renders `specimen.html` matching the layout and content of `sinhala_font.py`.
+pub fn render_specimen_html(font: ParsedFont) -> str fails { FontError } {
+    // Invert all non-Format-14 cmap subtables to collect legacy codepoints per glyph name.
+    let cp_by_glyph: Map<str, Vec<u32>> = Map.new()
+    for sub in font.cmap_subtables {
+        let skeys = sub.mapping.keys_view()
+        for i in 0..skeys.len() {
+            let cp = skeys[i]
+            let gid = (sub.mapping.lookup(cp) ?? 0u16).to_u64()
+            if gid < font.glyph_names.len() {
+                let gname = font.glyph_names[gid]
+                if cp_by_glyph.get_view(gname) is .Some(existing) {
+                    if !existing.contains(cp) {
+                        let copy = existing.to_owned()
+                        copy.push(cp)
+                        cp_by_glyph.insert(gname.clone(), copy)
+                    }
+                } else {
+                    cp_by_glyph.insert(gname.clone(), [cp])
+                }
+            }
+        }
+    }
+
+    let out = "<!doctype html>\n<html lang=\"en\"><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Legacy font glyph specimen</title>\n<style>\n:root { color-scheme: light dark; font-family: system-ui }\nbody { margin: 1.5rem }\nmain { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: .75rem }\nfigure { margin: 0; border: 1px solid GrayText; border-radius: .35rem; padding: .75rem; overflow-wrap: anywhere }\n.outline { height: 5rem; display: grid; place-items: center; text-align: center }\nsvg { width: 100%; height: 100%; max-height: 5rem; fill: currentColor }\n</style>\n<h1>Legacy font glyph specimen</h1>\n<p>Use the glyph names in your mapping and OpenType feature file.</p>\n<main>\n"
+
+    for gid in 0..font.glyph_names.len() {
+        let gname = font.glyph_names[gid]
+        let glyph_out = sfnt_glyph_outline(font, gid.to_u16())?
+        let outline_html = if glyph_out.has_outline {
+            let bb = glyph_out.bbox
+            let w = bb.x_max - bb.x_min
+            let h = bb.y_max - bb.y_min
+            let span = std.f64.max(std.f64.max(w, h), 1.0)
+            let pad = span * 0.08
+            let vx = sh_fmt_view_box_num(bb.x_min - pad)
+            let vy = sh_fmt_view_box_num(-bb.y_max - pad)
+            let vw = sh_fmt_view_box_num(w + 2.0 * pad)
+            let vh = sh_fmt_view_box_num(h + 2.0 * pad)
+            "<svg role=\"img\" aria-label=\"Glyph outline\" viewBox=\"${vx} ${vy} ${vw} ${vh}\"><path transform=\"scale(1 -1)\" d=\"${sh_html_escape(glyph_out.svg_path)}\"/></svg>"
+        } else {
+            "No outline"
+        }
+
+        let legacy = match cp_by_glyph.get_view(gname) {
+            .Some(list) => {
+                let sorted = list.to_owned()
+                sorted.sort()
+                let parts: Vec<str> = []
+                for cp in sorted {
+                    parts.push(sh_format_legacy_cp(cp))
+                }
+                std.text.join(parts, ", ")
+            },
+            .None => "Unencoded",
+        }
+        let aw = if gid < font.advance_widths.len() { font.advance_widths[gid] } else { 0u16 }
+        out.push("<figure><div class=\"outline\">${outline_html}</div><figcaption><code>${sh_html_escape(gname)}</code><br>${sh_html_escape(legacy)}<br>Glyph ${gid} · Advance ${aw}</figcaption></figure>\n")
+    }
+    out.push("</main>\n</html>\n")
+    out
+}
+
+/// Renders the empty starter `mapping.json` template written in specimen mode.
+pub fn render_empty_mapping_json() -> str {
+    "{\n  \"cmap\": {},\n  \"advance_widths\": {},\n  \"checks\": []\n}\n"
+}
+
+/// Renders `font.css` with a `@font-face` declaration covering the mapped Unicode codepoints.
+pub fn render_font_css(family: str, codepoints: [u32]) -> str {
+    let sorted: Vec<u32> = Vec.with_capacity(codepoints.len())
+    for i in 0..codepoints.len() {
+        sorted.push(codepoints[i])
+    }
+    sorted.sort()
+    let ranges: Vec<str> = Vec.with_capacity(sorted.len())
+    for cp in sorted {
+        ranges.push(format_unicode_key(cp))
+    }
+    let css_family = sh_css_escape(family)
+    let range_str = std.text.join(ranges, ", ")
+    "@font-face {\n  font-family: \"${css_family}\";\n  src: url(\"unicode.woff2\") format(\"woff2\");\n  unicode-range: ${range_str};\n}\n"
+}
+
+/// Renders `shaping.json` recording the verified shaping output for each check.
+pub fn render_shaping_json(checks: [ShapingCheck], results: [Vec<ShapedGlyph>]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[\n")
+    for i in 0..checks.len() {
+        if i > 0u64 {
+            b.push_str(",\n")
+        }
+        b.push_str("  {\n    \"text\": ")
+        std.json.push_str(mut b, checks[i].text)
+        b.push_str(",\n    \"glyphs\": [")
+        let gs = results[i]
+        for j in 0..gs.len() {
+            if j > 0u64 {
+                b.push_str(",")
+            }
+            let g = gs[j]
+            b.push_str("\n      {\n        \"name\": ")
+            std.json.push_str(mut b, g.name)
+            b.push_str(",\n        \"cluster\": ")
+            b.push_u64(g.cluster)
+            b.push_str(",\n        \"x_advance\": ")
+            b.push_i64(g.x_advance)
+            b.push_str(",\n        \"y_advance\": ")
+            b.push_i64(g.y_advance)
+            b.push_str(",\n        \"x_offset\": ")
+            b.push_i64(g.x_offset)
+            b.push_str(",\n        \"y_offset\": ")
+            b.push_i64(g.y_offset)
+            b.push_str("\n      }")
+        }
+        if gs.len() > 0u64 {
+            b.push_str("\n    ")
+        }
+        b.push_str("]\n  }")
+    }
+    b.push_str("\n]\n")
+    b.to_str() catch { std.Malformed { .. } => "[]\n" }
+}
+
+priv fn sh_file_stem(path: str) -> str {
+    let base = std.path.file_name_in(std.path.host_flavor(), path) catch {
+        std.NotFound { .. } => path.clone(),
+    }
+    let dot_idx = base.len()
+    let found = false
+    for i in 0..base.len() {
+        if base.byte(i) == 46u8 {
+            dot_idx = i
+            found = true
+        }
+    }
+    if found && dot_idx > 0u64 {
+        base[0..dot_idx].clone()
+    } else {
+        base
+    }
+}
+
+priv fn sh_verify_checks(
+    font_path: str,
+    label: str,
+    checks: [ShapingCheck],
+    final_cmap: Map<u32, str>,
+) -> Vec<Vec<ShapedGlyph>> needs { Shaper } fails { FontError, ShaperError } {
+    let all_results: Vec<Vec<ShapedGlyph>> = Vec.with_capacity(checks.len())
+    for i in 0..checks.len() {
+        let chk = checks[i]
+        let has_sinhala = false
+        let missing: Vec<u32> = []
+        let cpos: u64 = 0u64
+        while cpos < chk.text.len() {
+            let dec = std.text.decode_char(chk.text, cpos)
+            let cp: u32 = dec.c
+            cpos += dec.len
+            if !is_supported_cp(cp) {
+                fail FontError {
+                    message: "Shaping sample '${chk.text}' must contain Sinhala text with supported shared characters",
+                }
+            }
+            if is_sinhala_cp(cp) {
+                has_sinhala = true
+            }
+            if !final_cmap.contains(cp) && !missing.contains(cp) {
+                missing.push(cp)
+            }
+        }
+        if !has_sinhala {
+            fail FontError {
+                message: "Shaping sample '${chk.text}' must contain Sinhala text with supported shared characters",
+            }
+        }
+        if missing.len() > 0u64 {
+            missing.sort()
+            let labels: Vec<str> = []
+            for m in missing {
+                labels.push(format_unicode_key(m))
+            }
+            let lstr = std.text.join(labels, ", ")
+            fail FontError {
+                message: "Shaping sample '${chk.text}' uses unmapped code points in ${label} (${lstr})",
+            }
+        }
+        let shaped = Shaper.shape(font_path, chk.text)?
+        let names: Vec<str> = Vec.with_capacity(shaped.len())
+        let has_notdef = false
+        for g in shaped {
+            if g.name == ".notdef" {
+                has_notdef = true
+            }
+            names.push(g.name.clone())
+        }
+        if has_notdef || names != chk.glyphs {
+            let exp_s = std.text.join(chk.glyphs, ", ")
+            let got_s = std.text.join(names, ", ")
+            fail FontError {
+                message: "Shaping check failed for '${chk.text}' in ${label}. Expected [${exp_s}], got [${got_s}]. Check the cmap and feature rules.",
+            }
+        }
+        all_results.push(shaped)
+    }
+    all_results
+}
+
+priv fn sh_build_result_json(target_dir: str, files: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"success\":true,\"output_directory\":")
+    std.json.push_str(mut b, target_dir)
+    b.push_str(",\"files\":[")
+    for i in 0..files.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        std.json.push_str(mut b, files[i])
+    }
+    b.push_str("]}")
+    b.to_str() catch { std.Malformed { .. } => "{\"success\":true}" }
+}
+
+/// Executes the `sinhala-font` automation in specimen mode (when no mapping/features are given)
+/// or conversion mode (compiling Unicode cmap, `.fea` -> GSUB, WOFF2, and verifying shaping).
+pub fn run(
+    payload: Map<str, r10n.registry.FieldValue>,
+) -> r10n.registry.AutomationResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, Shaper, r10n.events.EventSink } fails { std.sys.IoError, FontError, ShaperError, r10n.registry.ValidationError } {
+    let input_file = r10n.registry.get_str(payload, "input_file", "").trim()
+    if input_file.is_empty() {
+        fail r10n.registry.ValidationError { message: "input_file is required" }
+    }
+    let output_directory = r10n.registry.get_str(payload, "output_directory", "r10n-output/sinhala-font").trim()
+    if output_directory.is_empty() {
+        fail r10n.registry.ValidationError { message: "output_directory is required" }
+    }
+    let mapping_opt = r10n.registry.get_opt_str(payload, "mapping_file")
+    let features_opt = r10n.registry.get_opt_str(payload, "features_file")
+
+    let mapping_path = match mapping_opt {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    let features_path = match features_opt {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+    let has_map = !mapping_path.is_empty()
+    let has_fea = !features_path.is_empty()
+    if has_map != has_fea {
+        fail r10n.registry.ValidationError {
+            message: "Provide both a mapping file and an OpenType feature file to convert the font",
+        }
+    }
+    if !(std.sys.Fs.exists(input_file)?) {
+        fail FontError { message: "Input font does not exist: ${input_file}" }
+    }
+    if has_map && !(std.sys.Fs.exists(mapping_path)?) {
+        fail FontError { message: "Input file does not exist: ${mapping_path}" }
+    }
+    if has_fea && !(std.sys.Fs.exists(features_path)?) {
+        fail FontError { message: "Input file does not exist: ${features_path}" }
+    }
+
+    let raw_font = std.sys.Fs.read(input_file)?
+    let font = parse_sfnt(raw_font.view_of())?
+
+    let stem = sh_file_stem(input_file)
+    let suffix = if has_map { "unicode" } else { "specimen" }
+    let target = std.path.join(output_directory, "${stem}-${suffix}")
+    if std.sys.Fs.exists(target)? {
+        fail FontError {
+            message: "Output already exists: ${target}. Choose another --output directory",
+        }
+    }
+
+    if !has_map {
+        r10n.events.EventSink.emit(.Progress {
+            current: 0u64,
+            total: 1u64,
+            has_total: true,
+            message: "Drawing the glyph specimen",
+            stage: "specimen",
+        })
+        let html = render_specimen_html(font)?
+        let empty_json = render_empty_mapping_json()
+        std.sys.Fs.make_dir_all(target)?
+        let specimen_path = std.path.join(target, "specimen.html")
+        let mapping_out_path = std.path.join(target, "mapping.json")
+        std.sys.Fs.write(specimen_path, std.bytes.of_str(html))?
+        std.sys.Fs.write(mapping_out_path, std.bytes.of_str(empty_json))?
+        let files: Vec<str> = [specimen_path.clone(), mapping_out_path.clone()]
+        for f in files {
+            r10n.events.EventSink.emit(.Artifact { path: f.clone() })
+        }
+        r10n.events.EventSink.emit(.Progress {
+            current: 1u64,
+            total: 1u64,
+            has_total: true,
+            message: "Glyph specimen and mapping template saved",
+            stage: "specimen",
+        })
+        return r10n.registry.AutomationResult {
+            success: true,
+            status: "ok",
+            summary: [
+                ("Output directory", target.clone()),
+                ("Glyphs", "${font.num_glyphs}"),
+                ("Mode", "specimen"),
+            ],
+            artifacts: files.clone(),
+            raw_json: sh_build_result_json(target, files.view_of()),
+        }
+    }
+
+    // Conversion mode.
+    let mapping_text = std.sys.Fs.read_text(mapping_path) catch {
+        std.Malformed { .. } => fail FontError { message: "Mapping file is not valid UTF-8: ${mapping_path}" },
+        io_err => fail io_err,
+    }
+    let fea_text = std.sys.Fs.read_text(features_path) catch {
+        std.Malformed { .. } => fail FontError { message: "Features file is not valid UTF-8: ${features_path}" },
+        io_err => fail io_err,
+    }
+
+    let known_glyphs: Set<str> = Set.new()
+    for i in 0..font.glyph_names.len() {
+        let nm = font.glyph_names[i]
+        if nm != ".notdef" {
+            let _ins = known_glyphs.insert(nm.clone())
+        }
+    }
+    let mapping = parse_and_validate_mapping(mapping_text, known_glyphs)?
+
+    r10n.events.EventSink.emit(.Progress {
+        current: 0u64,
+        total: 3u64,
+        has_total: true,
+        message: "Applying the reviewed Sinhala glyph mapping",
+        stage: "convert",
+    })
+
+    // Seed with shared characters (space, dotted circle) from the legacy best cmap.
+    let new_cmap: Map<u32, str> = Map.new()
+    let shared_cps: Vec<u32> = [0x0020u32, 0x25CCu32]
+    for scp in shared_cps {
+        if font.best_cmap.lookup(scp) is .Some(gid) {
+            let gidx = gid.to_u64()
+            if gidx < font.glyph_names.len() {
+                let gname = font.glyph_names[gidx]
+                if gname != ".notdef" && known_glyphs.contains(gname) {
+                    new_cmap.insert(scp, gname.clone())
+                }
+            }
+        }
+    }
+    let mkeys = mapping.cmap.keys_view()
+    for i in 0..mkeys.len() {
+        let key = mkeys[i]
+        let cp = parse_unicode_key(key)?
+        let gname = mapping.cmap.lookup(key) ?? ""
+        new_cmap.insert(cp, gname)
+    }
+
+    let plan = sfnt_plan_joiners(font, new_cmap)
+    let gsub_bytes = compile_fea_to_gsub(fea_text, plan.name_to_gid)?
+    r10n.events.EventSink.emit(.Progress {
+        current: 1u64,
+        total: 3u64,
+        has_total: true,
+        message: "Compiled Unicode mapping and OpenType features",
+        stage: "convert",
+    })
+
+    let ttf_bytes = sfnt_rebuild_ttf(font, plan, mapping.advance_widths, gsub_bytes.view_of())?
+    let woff2_bytes = woff2_encode(ttf_bytes.view_of())?
+
+    std.sys.Fs.make_dir_all(target)?
+    let ttf_path = std.path.join(target, "unicode.ttf")
+    let woff2_path = std.path.join(target, "unicode.woff2")
+    let css_path = std.path.join(target, "font.css")
+    let shaping_path = std.path.join(target, "shaping.json")
+    std.sys.Fs.write(ttf_path, ttf_bytes)?
+    std.sys.Fs.write(woff2_path, woff2_bytes)?
+    r10n.events.EventSink.emit(.Progress {
+        current: 2u64,
+        total: 3u64,
+        has_total: true,
+        message: "Exported TrueType and WOFF2 fonts",
+        stage: "convert",
+    })
+
+    let ttf_results = sh_verify_checks(ttf_path, "unicode.ttf", mapping.checks.view_of(), plan.cmap)?
+    let woff2_results = sh_verify_checks(woff2_path, "unicode.woff2", mapping.checks.view_of(), plan.cmap)?
+    if ttf_results != woff2_results {
+        fail FontError { message: "Glyph positions or clusters differ between TrueType and WOFF2" }
+    }
+
+    let shaping_json = render_shaping_json(mapping.checks.view_of(), ttf_results.view_of())
+    let mapped_cps: Vec<u32> = []
+    let pkeys = plan.cmap.keys_view()
+    for i in 0..pkeys.len() {
+        mapped_cps.push(pkeys[i])
+    }
+    let css_text = render_font_css(font.family_name, mapped_cps.view_of())
+    std.sys.Fs.write(shaping_path, std.bytes.of_str(shaping_json))?
+    std.sys.Fs.write(css_path, std.bytes.of_str(css_text))?
+
+    let files: Vec<str> = [ttf_path, woff2_path, css_path, shaping_path]
+    for f in files {
+        r10n.events.EventSink.emit(.Artifact { path: f.clone() })
+    }
+    let check_count = mapping.checks.len()
+    r10n.events.EventSink.emit(.Progress {
+        current: 3u64,
+        total: 3u64,
+        has_total: true,
+        message: "Passed ${check_count} shaping checks for both fonts",
+        stage: "convert",
+    })
+
+    r10n.registry.AutomationResult {
+        success: true,
+        status: "ok",
+        summary: [
+            ("Output directory", target.clone()),
+            ("Mapped codepoints", "${mapped_cps.len()}"),
+            ("Shaping checks", "$check_count"),
+            ("Mode", "unicode"),
+        ],
+        artifacts: files.clone(),
+        raw_json: sh_build_result_json(target, files.view_of()),
+    }
+}

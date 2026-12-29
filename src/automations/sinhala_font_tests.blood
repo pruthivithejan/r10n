@@ -1,0 +1,290 @@
+namespace r10n.automations.sinhala_font
+
+test "sinhala_font unicode key parsing and formatting" {
+    let cp = parse_unicode_key("U+0D9A")?
+    assert cp == 0x0D9Au32
+    assert is_sinhala_cp(cp)
+    assert is_supported_cp(cp)
+    assert is_supported_cp(0x200Du32)
+    assert is_supported_cp(0x200Cu32)
+    assert is_supported_cp(0x0020u32)
+    assert is_supported_cp(0x25CCu32)
+    assert !is_sinhala_cp(0x0041u32)
+    assert !is_supported_cp(0x0041u32)
+    assert format_unicode_key(0x0D9Au32) == "U+0D9A"
+    assert format_unicode_key(0x0020u32) == "U+0020"
+
+    let bad_lower = try {
+        let _x = parse_unicode_key("U+0d9a")?
+        false
+    } catch {
+        FontError { .. } => true,
+    }
+    assert bad_lower
+
+    let bad_len = try {
+        let _x = parse_unicode_key("U+D9A")?
+        false
+    } catch {
+        FontError { .. } => true,
+    }
+    assert bad_len
+}
+
+test "sinhala_font mapping validation rules" {
+    let known: Set<str> = Set.new()
+    let _1 = known.insert("w")
+    let _2 = known.insert("l")
+    let _3 = known.insert("sathara_dotted_circle")
+
+    // Valid with UTF-8 BOM and omitted advance_widths.
+    let valid_json = "\u{FEFF}{\"cmap\":{\"U+0D85\":\"w\",\"U+25CC\":\"sathara_dotted_circle\"},\"checks\":[{\"text\":\"අ\",\"glyphs\":[\"w\"]}]}"
+    let parsed = parse_and_validate_mapping(valid_json, known)?
+    assert parsed.cmap.len() == 2u64
+    assert parsed.advance_widths.len() == 0u64
+    assert parsed.checks.len() == 1u64
+
+    // Reject unknown top-level key.
+    let bad_extra = try {
+        let _m = parse_and_validate_mapping("{\"cmap\":{\"U+0D85\":\"w\"},\"checks\":[{\"text\":\"අ\",\"glyphs\":[\"w\"]}],\"extra\":1}", known)?
+        false
+    } catch {
+        FontError { .. } => true,
+    }
+    assert bad_extra
+
+    // Reject missing Sinhala codepoint.
+    let bad_no_si = try {
+        let _m = parse_and_validate_mapping("{\"cmap\":{\"U+25CC\":\"sathara_dotted_circle\"},\"checks\":[{\"text\":\"අ\",\"glyphs\":[\"w\"]}]}", known)?
+        false
+    } catch {
+        FontError { .. } => true,
+    }
+    assert bad_no_si
+
+    // Reject unknown glyph name.
+    let bad_glyph = try {
+        let _m = parse_and_validate_mapping("{\"cmap\":{\"U+0D85\":\"missing\"},\"checks\":[{\"text\":\"අ\",\"glyphs\":[\"w\"]}]}", known)?
+        false
+    } catch {
+        FontError { .. } => true,
+    }
+    assert bad_glyph
+
+    // Reject non-integer advance width.
+    let bad_aw = try {
+        let _m = parse_and_validate_mapping("{\"cmap\":{\"U+0D85\":\"w\"},\"advance_widths\":{\"w\":500.5},\"checks\":[{\"text\":\"අ\",\"glyphs\":[\"w\"]}]}", known)?
+        false
+    } catch {
+        FontError { .. } => true,
+    }
+    assert bad_aw
+
+    // Reject empty checks.
+    let bad_checks = try {
+        let _m = parse_and_validate_mapping("{\"cmap\":{\"U+0D85\":\"w\"},\"checks\":[]}", known)?
+        false
+    } catch {
+        FontError { .. } => true,
+    }
+    assert bad_checks
+}
+
+test "sinhala_font woff2 base128 roundtrip" {
+    let cases: Vec<u32> = [0u32, 1u32, 127u32, 128u32, 16383u32, 16384u32, 66260u32, 0x0FFFFFFFu32]
+    for v in cases {
+        let buf = std.bytes.Bytes.new()
+        woff2_push_base128(mut buf, v)
+        let (decoded, next_pos) = woff2_read_base128(buf.view_of(), 0u64)?
+        assert decoded == v
+        assert next_pos == buf.len()
+    }
+}
+
+test "sinhala_font fea compiler single ligature and chain" {
+    let gids: Map<str, u16> = Map.new()
+    gids.insert(".notdef", 0u16)
+    gids.insert("a", 1u16)
+    gids.insert("b", 2u16)
+    gids.insert("c", 3u16)
+    gids.insert("ab", 4u16)
+    gids.insert("abc", 5u16)
+    gids.insert("q", 6u16)
+    gids.insert("eq", 7u16)
+    gids.insert("alt_a", 8u16)
+
+    let fea = """
+languagesystem DFLT dflt;
+languagesystem sinh dflt;
+@ctx = [b c];
+feature akhn {
+    sub a b by ab;
+    sub a b c by abc;
+} akhn;
+feature blws {
+    sub a by alt_a;
+    sub @ctx q' by eq;
+} blws;
+"""
+    let gsub = compile_fea_to_gsub(fea, gids)?
+    assert gsub.len() > 10u64
+    // Header: version 1.0, scriptListOffset = 10.
+    assert sfnt_u16_be(gsub.view_of(), 0u64)? == 1u16
+    assert sfnt_u16_be(gsub.view_of(), 2u64)? == 0u16
+    assert sfnt_u16_be(gsub.view_of(), 4u64)? == 10u16
+
+    let sl_off = 10u64
+    let fl_off = sfnt_u16_be(gsub.view_of(), 6u64)?.to_u64()
+    let ll_off = sfnt_u16_be(gsub.view_of(), 8u64)?.to_u64()
+    // ScriptList has 2 scripts: DFLT and sinh.
+    assert sfnt_u16_be(gsub.view_of(), sl_off)? == 2u16
+    assert sfnt_tag_at(gsub.view_of(), sl_off + 2u64)? == "DFLT"
+    assert sfnt_tag_at(gsub.view_of(), sl_off + 8u64)? == "sinh"
+
+    // FeatureList has 2 features sorted ascending: akhn, blws.
+    assert sfnt_u16_be(gsub.view_of(), fl_off)? == 2u16
+    assert sfnt_tag_at(gsub.view_of(), fl_off + 2u64)? == "akhn"
+    assert sfnt_tag_at(gsub.view_of(), fl_off + 8u64)? == "blws"
+
+    // LookupList: 0 = akhn Type 4, 1 = blws Type 1, 2 = nested Type 1 for chain, 3 = blws Type 6.
+    assert sfnt_u16_be(gsub.view_of(), ll_off)? == 4u16
+    let lk0_off = ll_off + sfnt_u16_be(gsub.view_of(), ll_off + 2u64)?.to_u64()
+    assert sfnt_u16_be(gsub.view_of(), lk0_off)? == 4u16
+    // Verify longest-first ordering inside LigatureSet for glyph 'a': 'abc' (3 components) before 'ab' (2 components).
+    let sub0_off = lk0_off + sfnt_u16_be(gsub.view_of(), lk0_off + 6u64)?.to_u64()
+    let set0_off = sub0_off + sfnt_u16_be(gsub.view_of(), sub0_off + 6u64)?.to_u64()
+    assert sfnt_u16_be(gsub.view_of(), set0_off)? == 2u16
+    let lig0_off = set0_off + sfnt_u16_be(gsub.view_of(), set0_off + 2u64)?.to_u64()
+    assert sfnt_u16_be(gsub.view_of(), lig0_off)? == 5u16
+    assert sfnt_u16_be(gsub.view_of(), lig0_off + 2u64)? == 3u16
+    let lig1_off = set0_off + sfnt_u16_be(gsub.view_of(), set0_off + 4u64)?.to_u64()
+    assert sfnt_u16_be(gsub.view_of(), lig1_off)? == 4u16
+    assert sfnt_u16_be(gsub.view_of(), lig1_off + 2u64)? == 2u16
+
+    let lk3_off = ll_off + sfnt_u16_be(gsub.view_of(), ll_off + 8u64)?.to_u64()
+    assert sfnt_u16_be(gsub.view_of(), lk3_off)? == 6u16
+}
+
+test "sinhala_font writers produce expected css and shaping json" {
+    let css = render_font_css("Sathara \"Pro\"", [0x0D85u32, 0x0020u32, 0x200Du32])
+    assert css.contains("font-family: \"Sathara \\22 Pro\\22 \";")
+    assert css.contains("src: url(\"unicode.woff2\") format(\"woff2\");")
+    assert css.contains("unicode-range: U+0020, U+0D85, U+200D;")
+
+    let empty = render_empty_mapping_json()
+    assert empty.contains("\"cmap\": {}")
+    assert empty.contains("\"advance_widths\": {}")
+    assert empty.contains("\"checks\": []")
+
+    let chks: Vec<ShapingCheck> = [ShapingCheck { text: "අ", glyphs: ["w"] }]
+    let res: Vec<Vec<ShapedGlyph>> = [[ShapedGlyph { name: "w", cluster: 0u64, x_advance: 512i64, y_advance: 0i64, x_offset: 0i64, y_offset: 0i64 }]]
+    let sj = render_shaping_json(chks.view_of(), res.view_of())
+    assert sj.contains("\"text\": \"අ\"")
+    assert sj.contains("\"name\": \"w\"")
+    assert sj.contains("\"x_advance\": 512")
+}
+
+test "sinhala_font run rejects unpaired mapping_file" {
+    let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+    payload.insert("input_file", .StrVal("/font.ttf"))
+    payload.insert("mapping_file", .StrVal("/mapping.json"))
+    payload.insert("output_directory", .StrVal("/out"))
+    let rejected = provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, Shaper.Stub, r10n.events.EventSink.Null } {
+        try {
+            let _r = run(payload)?
+            false
+        } catch {
+            r10n.registry.ValidationError { .. } => true,
+            _ => false,
+        }
+    }
+    assert rejected
+}
+
+test "sinhala_font parse_hb_shape_json parses harfbuzz output" {
+    let raw = "[{\"g\":\"l\",\"cl\":0,\"dx\":0,\"dy\":0,\"ax\":600,\"ay\":0},{\"g\":\"equal\",\"cl\":1,\"dx\":-50,\"dy\":10,\"ax\":0,\"ay\":0}]"
+    let gs = parse_hb_shape_json(raw)?
+    assert gs.len() == 2u64
+    assert gs[0].name == "l"
+    assert gs[0].x_advance == 600i64
+    assert gs[1].name == "equal"
+    assert gs[1].cluster == 1u64
+    assert gs[1].x_offset == -50i64
+    assert gs[1].y_offset == 10i64
+}
+
+test "sinhala_font integration sathara recipe specimen and conversion" {
+    let recipe_dir = "old/r10n-output/sinhala-font/Sathara-recipe"
+    let ttf_in = std.path.join(recipe_dir, "SINHA-Sathara-FreeTypo.ttf")
+    let map_in = std.path.join(recipe_dir, "mapping.json")
+    let fea_in = std.path.join(recipe_dir, "layout.fea")
+
+    provide { std.sys.Host } {
+        let tmp_dir = std.r#test.TempDir.with_prefix("r10n-sinhala-font-test")?
+        let out_dir = std.r#test.TempDir.keep(move tmp_dir)
+
+        // 1. Parse source TTF directly and verify key metadata.
+        let raw_ttf = std.sys.Fs.read(ttf_in)?
+        let font = parse_sfnt(raw_ttf.view_of())?
+        assert font.num_glyphs == 244u16
+        assert font.glyph_names.len() == 244u64
+        assert font.index_to_loc_format == 0i16
+        assert font.best_cmap.len() > 0u64
+
+        // 2. Specimen mode via run().
+        let spec_payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        spec_payload.insert("input_file", .StrVal(ttf_in.clone()))
+        spec_payload.insert("output_directory", .StrVal(out_dir.clone()))
+        let spec_res = provide { Shaper.Stub, r10n.events.EventSink.Null } {
+            run(spec_payload)?
+        }
+        assert spec_res.success
+        assert spec_res.artifacts.len() == 2u64
+        let spec_html = std.sys.Fs.read_text(spec_res.artifacts[0])?
+        assert spec_html.contains("Legacy font glyph specimen")
+        assert spec_html.contains("sathara_ku")
+        assert spec_html.contains("<svg ")
+
+        // 3. Conversion mode with Shaper.Live when hb-shape is available.
+        let has_hb = r10n.deps.find_tool("hb-shape").is_some()
+        if has_hb {
+            let conv_payload: Map<str, r10n.registry.FieldValue> = Map.new()
+            conv_payload.insert("input_file", .StrVal(ttf_in.clone()))
+            conv_payload.insert("mapping_file", .StrVal(map_in))
+            conv_payload.insert("features_file", .StrVal(fea_in))
+            conv_payload.insert("output_directory", .StrVal(out_dir.clone()))
+            let conv_res = provide { Shaper.Live, r10n.events.EventSink.Null } {
+                run(conv_payload)?
+            }
+            assert conv_res.success
+            assert conv_res.artifacts.len() == 4u64
+
+            // Verify generated unicode.ttf checksum, OS/2 Sinhala bit, GSUB presence, and no DSIG.
+            let out_ttf = std.sys.Fs.read(conv_res.artifacts[0])?
+            assert sfnt_checksum(out_ttf.view_of()) == 0xB1B0AFBAu32
+            let rebuilt = parse_sfnt(out_ttf.view_of())?
+            assert rebuilt.tables.contains("GSUB")
+            assert !rebuilt.tables.contains("DSIG")
+            let os2_opt = rebuilt.tables.get_view("OS/2")
+            assert os2_opt.is_some()
+            if os2_opt is .Some(os2) {
+                let ur3 = sfnt_u32_be(os2.view_of(), 50u64)?
+                assert (ur3 & 0x00000200u32) != 0u32
+            }
+
+            // Verify generated unicode.woff2 magic and round-trip decode.
+            let out_woff2 = std.sys.Fs.read(conv_res.artifacts[1])?
+            assert woff2_is_magic(out_woff2.view_of())
+            let decoded_sfnt = woff2_decode(out_woff2.view_of())?
+            assert sfnt_checksum(decoded_sfnt.view_of()) == 0xB1B0AFBAu32
+        }
+
+        // Cleanup temp dir best-effort.
+        let _rm = try {
+            std.sys.Fs.remove_tree(out_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
