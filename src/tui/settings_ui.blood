@@ -1,0 +1,310 @@
+namespace r10n.tui
+
+/// Prompts a yes/no confirmation question on stderr/stdin.
+/// Returns `default_yes` on empty input, `false` on EOF.
+pub fn prompt_confirm(
+    question: str,
+    default_yes: bool,
+) -> bool needs { std.sys.Stdio } {
+    let hint = if default_yes { "[Y/n]" } else { "[y/N]" }
+    let reader = LineReader.new()
+    loop {
+        let line_opt = prompt_line_with(mut reader, "${r10n.events.safe_text(question)} $hint: ")
+        let .Some(raw) = line_opt else { return false }
+        let lower = std.text.ascii_lower_str(raw.trim())
+        match lower {
+            "" => return default_yes,
+            "y" | "yes" => return true,
+            "n" | "no" | "q" => return false,
+            _ => write_err("Enter yes or no.\n"),
+        }
+    }
+}
+
+/// Prompts for a secret value with terminal echo disabled when interactive.
+/// Never echoes or logs the entered secret back.
+pub fn prompt_secret(label: str) -> Option<str> needs { std.sys.Stdio, std.sys.Tty } {
+    let safe_label = r10n.events.safe_text(label)
+    if is_interactive() {
+        let raw_bytes = try {
+            std.sys.Tty.prompt_no_echo("$safe_label: ", 4096u64)?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        write_err("\n")
+        let s = raw_bytes.to_str() catch { std.Malformed { .. } => return .None }
+        let trimmed = strip_trailing_eol(s)
+        if trimmed.is_empty() {
+            .None
+        } else {
+            .Some(trimmed)
+        }
+    } else {
+        let reader = LineReader.new()
+        let line_opt = prompt_line_with(mut reader, "$safe_label: ")
+        match line_opt {
+            .Some(s) => {
+                let trimmed = strip_trailing_eol(s)
+                if trimmed.is_empty() { .None } else { .Some(trimmed) }
+            },
+            .None => .None,
+        }
+    }
+}
+
+priv fn strip_trailing_eol(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == 10u8 || b == 13u8 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+/// Prompts for a text line with a default value; pressing Enter keeps `default_val`.
+priv fn prompt_with_default(
+    mut reader: LineReader,
+    label: str,
+    default_val: str,
+    required: bool,
+) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let prompt = if default_val.is_empty() {
+            "${r10n.events.safe_text(label)}: "
+        } else {
+            "${r10n.events.safe_text(label)} [${sanitize_path_label(default_val)}]: "
+        }
+        let .Some(raw) = prompt_line_with(mut reader, prompt) else { return .None }
+        let trimmed = raw.trim()
+        if trimmed == "q" && required && default_val.is_empty() {
+            return .None
+        }
+        if trimmed.is_empty() {
+            if !default_val.is_empty() || !required {
+                return .Some(default_val.clone())
+            }
+            write_err("A value is required.\n")
+        } else {
+            return .Some(trimmed)
+        }
+    }
+}
+
+priv fn prompt_bool_with_default(
+    mut reader: LineReader,
+    label: str,
+    default_val: bool,
+) -> Option<bool> needs { std.sys.Stdio } {
+    let hint = if default_val { "Y/n" } else { "y/N" }
+    loop {
+        let .Some(raw) = prompt_line_with(mut reader, "${r10n.events.safe_text(label)} [$hint]: ") else {
+            return .None
+        }
+        let lower = std.text.ascii_lower_str(raw.trim())
+        match lower {
+            "" => return .Some(default_val),
+            "y" | "yes" | "true" | "1" => return .Some(true),
+            "n" | "no" | "false" | "0" => return .Some(false),
+            _ => write_err("Enter yes or no.\n"),
+        }
+    }
+}
+
+/// Interactive setup wizard updating theme, accessibility, reduced motion, and default output dir.
+pub fn prompt_setup_document(
+    current: r10n.settings.Document,
+) -> Option<r10n.settings.Document> needs { std.sys.Stdio } {
+    let doc = current.clone()
+    let reader = LineReader.new()
+    write_err("r10n setup — press Enter to keep current values.\n")
+
+    let theme_done = false
+    while !theme_done {
+        let cur_theme = if doc.theme.is_empty() { "dark" } else { doc.theme }
+        let .Some(t_raw) = prompt_with_default(mut reader, "Theme (dark/light/system)", cur_theme, true) else {
+            return .None
+        }
+        let lower = std.text.ascii_lower_str(t_raw.trim())
+        if lower == "dark" || lower == "light" || lower == "system" {
+            doc.theme = lower
+            theme_done = true
+        } else {
+            write_err("Choose dark, light, or system.\n")
+        }
+    }
+
+    let .Some(acc) = prompt_bool_with_default(mut reader, "Enable accessible mode?", doc.accessible) else {
+        return .None
+    }
+    doc.accessible = acc
+
+    let .Some(rm) = prompt_bool_with_default(mut reader, "Reduce motion/animations?", doc.reduced_motion) else {
+        return .None
+    }
+    doc.reduced_motion = rm
+
+    let .Some(out_dir) = prompt_with_default(
+        mut reader,
+        "Default output directory (blank for r10n-output)",
+        doc.output_directory,
+        false,
+    ) else {
+        return .None
+    }
+    doc.output_directory = out_dir
+
+    .Some(doc)
+}
+
+/// Interactive prompt for adding or editing a named SMTP profile (never stores/prints password).
+pub fn prompt_smtp_profile(
+    profile_name: str,
+    existing: Option<r10n.settings.SmtpProfile>,
+) -> Option<r10n.settings.SmtpProfile> needs { std.sys.Stdio } {
+    let def_server = match existing { .Some(p) => p.smtp_server, .None => "smtp.gmail.com" }
+    let def_port = match existing { .Some(p) => p.smtp_port, .None => 587u64 }
+    let def_email = match existing { .Some(p) => p.email, .None => "" }
+    let def_subject = match existing { .Some(p) => p.subject, .None => "" }
+    let def_tls = match existing { .Some(p) => p.use_tls, .None => true }
+
+    let reader = LineReader.new()
+    write_err("SMTP profile \"${r10n.events.safe_text(profile_name)}\"\n")
+
+    let .Some(smtp_server) = prompt_with_default(mut reader, "SMTP server", def_server, true) else {
+        return .None
+    }
+
+    let smtp_port = def_port
+    let port_done = false
+    while !port_done {
+        let .Some(p_str) = prompt_with_default(mut reader, "SMTP port (1-65535)", "$def_port", true) else {
+            return .None
+        }
+        let parsed = try {
+            std.num.parse_u64(p_str.trim())?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        if parsed >= 1 && parsed <= 65535 {
+            smtp_port = parsed
+            port_done = true
+        } else {
+            write_err("Enter a port between 1 and 65535.\n")
+        }
+    }
+
+    let .Some(email) = prompt_with_default(mut reader, "Sender email address", def_email, true) else {
+        return .None
+    }
+    let .Some(subject) = prompt_with_default(mut reader, "Default email subject (optional)", def_subject, false) else {
+        return .None
+    }
+    let .Some(use_tls) = prompt_bool_with_default(mut reader, "Use TLS?", def_tls) else {
+        return .None
+    }
+
+    .Some(r10n.settings.SmtpProfile {
+        smtp_server,
+        smtp_port,
+        email,
+        subject,
+        use_tls,
+    })
+}
+
+priv fn prompt_f64_with_default(
+    mut reader: LineReader,
+    label: str,
+    default_val: f64,
+    allow_zero: bool,
+) -> Option<f64> needs { std.sys.Stdio } {
+    let def_str = ""
+    std.text.push_f64_shortest(mut def_str, default_val)
+    loop {
+        let .Some(raw) = prompt_with_default(mut reader, label, def_str, true) else {
+            return .None
+        }
+        let parsed = try {
+            std.num.parse_f64(raw.trim())?
+        } catch {
+            std.Malformed { .. } => -1.0,
+        }
+        let ok = if allow_zero { parsed >= 0.0 } else { parsed > 0.0 }
+        if ok {
+            return .Some(parsed)
+        }
+        write_err(if allow_zero { "Enter a number >= 0.\n" } else { "Enter a number > 0.\n" })
+    }
+}
+
+/// Interactive wizard for configuring one or more placed text fields inside a PDF template profile.
+pub fn prompt_pdf_wizard_fields() -> Option<Map<str, r10n.settings.PdfFieldConfig>> needs { std.sys.Stdio } {
+    let fields: Map<str, r10n.settings.PdfFieldConfig> = Map.new()
+    let reader = LineReader.new()
+    write_err("PDF template field wizard — define at least one field (blank name when done).\n")
+    loop {
+        let prompt = if fields.len() == 0 {
+            "Field name (e.g. Name): "
+        } else {
+            "Another field name (blank to finish): "
+        }
+        let .Some(raw_name) = prompt_line_with(mut reader, prompt) else { return .None }
+        let name = raw_name.trim()
+        if name.is_empty() {
+            if fields.len() == 0 {
+                write_err("Define at least one field.\n")
+                continue
+            }
+            return .Some(fields)
+        }
+        let .Some(x) = prompt_f64_with_default(mut reader, "  X position (points)", 100.0, true) else {
+            return .None
+        }
+        let .Some(y) = prompt_f64_with_default(mut reader, "  Y position (points)", 400.0, true) else {
+            return .None
+        }
+        let .Some(font_size) = prompt_f64_with_default(mut reader, "  Font size (points)", 24.0, false) else {
+            return .None
+        }
+        let alignment = "left"
+        let align_done = false
+        while !align_done {
+            let .Some(a_raw) = prompt_with_default(mut reader, "  Alignment (left/center/right)", "left", true) else {
+                return .None
+            }
+            let lower = std.text.ascii_lower_str(a_raw.trim())
+            if lower == "left" || lower == "center" || lower == "right" {
+                alignment = lower
+                align_done = true
+            } else {
+                write_err("Choose left, center, or right.\n")
+            }
+        }
+        let .Some(font_weight) = prompt_with_default(mut reader, "  Font weight (normal/bold)", "normal", true) else {
+            return .None
+        }
+        let .Some(max_width) = prompt_f64_with_default(mut reader, "  Max width (0 for unlimited)", 0.0, true) else {
+            return .None
+        }
+        let field_name = name.clone()
+        fields.insert(
+            name,
+            r10n.settings.PdfFieldConfig {
+                x,
+                y,
+                font_size,
+                font_weight,
+                alignment,
+                color: [],
+                max_width,
+                font_path: "",
+            },
+        )
+        write_err("Added field \"$field_name\".\n")
+    }
+}

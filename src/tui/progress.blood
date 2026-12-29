@@ -1,0 +1,266 @@
+namespace r10n.tui
+
+/// Maximum number of rolling log lines displayed in the progress view.
+pub const MAX_PROGRESS_LOGS: u64 = 6
+
+/// Live execution state for an automation run.
+pub struct ProgressState {
+    pub title: str,
+    pub status_text: str,
+    pub current: u64,
+    pub total: u64,
+    pub has_total: bool,
+    pub logs: Vec<str>,
+    pub tick: u64,
+    pub reduced_motion: bool,
+    pub done: bool,
+    pub cancelled: bool,
+}
+
+/// Messages emitted by the progress view.
+@derive(Copy, Eq)
+pub enum ProgressMsg {
+    Cancel,
+    Tick,
+    Noop,
+}
+
+/// Creates a fresh `ProgressState`.
+pub fn new_progress_state(title: str, reduced_motion: bool) -> ProgressState {
+    ProgressState {
+        title: title.clone(),
+        status_text: "Starting…",
+        current: 0,
+        total: 0,
+        has_total: false,
+        logs: [],
+        tick: 0,
+        reduced_motion,
+        done: false,
+        cancelled: false,
+    }
+}
+
+priv fn push_rolling_log(mut logs: Vec<str>, msg: str) {
+    logs.push(r10n.events.safe_text(r10n.events.redact_email_text(msg)))
+    if logs.len() > MAX_PROGRESS_LOGS {
+        let start = logs.len() - MAX_PROGRESS_LOGS
+        let trimmed: Vec<str> = []
+        for i in start..logs.len() {
+            trimmed.push(logs[i].clone())
+        }
+        logs = trimmed
+    }
+}
+
+/// Applies one structured `r10n.events.Event` to `s`.
+pub fn apply_event(mut s: ProgressState, ev: r10n.events.Event) {
+    match ev {
+        .Hello { .. } => (),
+        .Started { .. } => {
+            if !s.cancelled {
+                s.status_text = "Running"
+            }
+        },
+        .Progress { current, total, has_total, message, .. } => {
+            s.current = current
+            if has_total && total > 0 {
+                s.total = total
+                s.has_total = true
+            }
+            if !s.cancelled && !message.is_empty() {
+                s.status_text = r10n.events.safe_text(r10n.events.redact_email_text(message))
+            }
+        },
+        .Log { message, .. } => {
+            push_rolling_log(mut s.logs, message)
+        },
+        .Artifact { path } => {
+            push_rolling_log(mut s.logs, "Artifact: ${r10n.events.safe_text(path)}")
+        },
+        .Completed { success, status, .. } => {
+            s.done = true
+            if success {
+                s.status_text = if status.is_empty() {
+                    "Completed"
+                } else {
+                    "Completed (${r10n.events.safe_text(status)})"
+                }
+            } else {
+                s.status_text = if status.is_empty() {
+                    "Failed"
+                } else {
+                    "Failed (${r10n.events.safe_text(status)})"
+                }
+            }
+        },
+        .Error { error, .. } => {
+            s.done = true
+            s.status_text = "Failed: ${r10n.events.safe_text(r10n.events.redact_email_text(error))}"
+        },
+        .Cancelled { .. } => {
+            s.done = true
+            s.cancelled = true
+            s.status_text = "Cancelled"
+        },
+    }
+}
+
+priv fn format_field_value(val: r10n.registry.FieldValue) -> str {
+    match val {
+        .StrVal(s) => r10n.events.safe_text(r10n.events.redact_email_text(s)),
+        .IntVal(n) => "$n",
+        .FloatVal(f) => {
+            let s = ""
+            std.text.push_f64_shortest(mut s, f)
+            s
+        },
+        .BoolVal(b) => if b { "true" } else { "false" },
+        .NullVal => "(none)",
+    }
+}
+
+priv fn humanize_key(key: str) -> str {
+    r10n.events.safe_text(key.replace("_", " "))
+}
+
+priv fn format_kv_table(title: str, rows: Vec<(str, str)>) -> str {
+    let key_w: u64 = 5
+    let val_w: u64 = 5
+    for i in 0..rows.len() {
+        let (k, v) = rows[i]
+        let kw = ui.tokens.str_width_with(k, .Unicode)
+        let vw = ui.tokens.str_width_with(v, .Unicode)
+        if kw > key_w { key_w = kw }
+        if vw > val_w { val_w = vw }
+    }
+    if key_w > 32 { key_w = 32 }
+    if val_w > 56 { val_w = 56 }
+    let sep_k = ""
+    let sep_v = ""
+    for _i in 0..(key_w + 2) { sep_k.push("─") }
+    for _i in 0..(val_w + 2) { sep_v.push("─") }
+
+    let out = "${r10n.events.safe_text(title)}\n"
+    out.push("┌$sep_k┬$sep_v┐\n")
+    out.push("│ ${pad_cols("Field", key_w)} │ ${pad_cols("Value", val_w)} │\n")
+    out.push("├$sep_k┼$sep_v┤\n")
+    for i in 0..rows.len() {
+        let (k, v) = rows[i]
+        let kf = pad_cols(ui.tokens.fit(k, key_w, .Right), key_w)
+        let vf = pad_cols(ui.tokens.fit(v, val_w, .Right), val_w)
+        out.push("│ $kf │ $vf │\n")
+    }
+    out.push("└$sep_k┴$sep_v┘\n")
+    out
+}
+
+/// Formats the pre-run input review table for `meta` and `payload`.
+pub fn format_review_table(
+    meta: r10n.registry.AutomationMeta,
+    payload: Map<str, r10n.registry.FieldValue>,
+) -> str {
+    let rows: Vec<(str, str)> = []
+    for i in 0..meta.fields.len() {
+        let spec = meta.fields[i]
+        let label = humanize_key(spec.name)
+        let val_str = match payload.lookup(spec.name) {
+            .Some(v) => format_field_value(v),
+            .None => if spec.has_default {
+                r10n.events.safe_text(spec.default_val)
+            } else {
+                "(none)"
+            },
+        }
+        rows.push((label, val_str))
+    }
+    format_kv_table("Review ${meta.title}", rows)
+}
+
+/// Formats the post-run results table (plus any artifact paths).
+pub fn format_results_table(res: r10n.registry.AutomationResult) -> str {
+    let rows: Vec<(str, str)> = []
+    rows.push(("status", r10n.events.safe_text(res.status)))
+    for i in 0..res.summary.len() {
+        let (k, v) = res.summary[i]
+        rows.push((humanize_key(k), r10n.events.safe_text(r10n.events.redact_email_text(v))))
+    }
+    let out = format_kv_table("Results", rows)
+    for i in 0..res.artifacts.len() {
+        out.push("Artifact: ${r10n.events.safe_text(res.artifacts[i])}\n")
+    }
+    out
+}
+
+/// Renders the live execution progress view inside `v`.
+/// Honors `s.reduced_motion` by rendering a static indicator instead of a spinner glyph.
+pub fn draw_progress(s: ProgressState, mut v: tui.View<ProgressMsg>) {
+    let th = v.theme()
+    let accent = th.accent.foreground
+    let fg = th.text.foreground
+    let chrome = th.quiet.foreground
+    let track = th.raised
+    let permille: u16 = if s.has_total && s.total > 0 {
+        let pct = (s.current * 1000) / s.total
+        if pct > 1000 { 1000u16 } else { pct.to_u16() }
+    } else {
+        0u16
+    }
+    let status_line = if s.done {
+        r10n.events.safe_text(s.status_text)
+    } else if s.reduced_motion {
+        "• ${r10n.events.safe_text(s.status_text)}"
+    } else {
+        "${tui.kit.spinner_glyph(s.tick)} ${r10n.events.safe_text(s.status_text)}"
+    }
+
+    v.col(width: .Fill, gap: 1, padding: .x(1)) { mut v =>
+        v.text_untrusted(r10n.events.safe_text(s.title), foreground: accent, bold: true)
+        v.text_untrusted(status_line, foreground: fg)
+        if s.has_total && s.total > 0 {
+            v.row(width: .Fill, gap: 1) { mut v =>
+                v.progress(permille: permille, foreground: accent, track_color: track, width: .Fill)
+                let pct_whole = permille / 10
+                v.text("$pct_whole%", foreground: fg)
+            }
+        }
+        if s.logs.len() > 0 {
+            let start = if s.logs.len() > MAX_PROGRESS_LOGS {
+                s.logs.len() - MAX_PROGRESS_LOGS
+            } else {
+                0
+            }
+            v.col(width: .Fill) { mut v =>
+                for i in start..s.logs.len() {
+                    v.text_untrusted(s.logs[i], foreground: chrome, wrap: true)
+                }
+            }
+        }
+        if !s.done {
+            v.text("Ctrl+C or Esc: cancel the active automation", foreground: chrome)
+        }
+    }
+}
+
+/// Prints the pre-run review table (and any safety confirmation text) and prompts yes/no.
+pub fn confirm_review(
+    meta: r10n.registry.AutomationMeta,
+    payload: Map<str, r10n.registry.FieldValue>,
+    _prefs: Prefs,
+) -> bool needs { std.sys.Stdio } {
+    write_err(format_review_table(meta, payload))
+    if !meta.confirmation.is_empty() {
+        write_err("${r10n.events.safe_text(meta.confirmation)}\n")
+    }
+    let reader = LineReader.new()
+    loop {
+        let line_opt = prompt_line_with(mut reader, "Run this automation? [y/N]: ")
+        let .Some(raw) = line_opt else { return false }
+        let lower = std.text.ascii_lower_str(raw.trim())
+        match lower {
+            "y" | "yes" => return true,
+            "" | "n" | "no" | "q" => return false,
+            _ => write_err("Enter yes or no.\n"),
+        }
+    }
+}
