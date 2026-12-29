@@ -124,7 +124,7 @@ pub fn build_ffmpeg_args(spec: EncodeSpec) -> Vec<str> fails { VideoError } {
         "vout"
     }
 
-    let filter_str = filter.to_str() catch { std.Malformed { .. } => "" }
+    let filter_str = std.text.from_utf8_lossy(filter.view_of())
     args.push("-filter_complex")
     args.push(filter_str)
     args.push("-map")
@@ -178,12 +178,29 @@ pub layer VideoEncoder.Mock: VideoEncoder {
 }
 
 priv fn ext_lower(name: str) -> str {
-    let ext = try {
-        std.path.extension_in(std.path.host_flavor(), name)?
-    } catch {
-        std.NotFound { .. } => "",
+    let n = name.len()
+    let sep_idx: u64 = 0u64
+    let has_sep = false
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == 47u8 || b == 92u8 {
+            sep_idx = i
+            has_sep = true
+        }
     }
-    std.text.ascii_lower_str(ext)
+    let start = if has_sep { sep_idx + 1u64 } else { 0u64 }
+    let dot_idx = n
+    let has_dot = false
+    for i in start..n {
+        if name.byte(i) == 46u8 {
+            dot_idx = i
+            has_dot = true
+        }
+    }
+    if !has_dot || dot_idx == start || dot_idx + 1u64 >= n {
+        return ""
+    }
+    std.text.ascii_lower_str(name[(dot_idx + 1u64)..n].clone())
 }
 
 priv fn file_stem(name: str) -> str {
@@ -465,7 +482,7 @@ pub fn resolve_slides(order: str, assets: Vec<Asset>) -> Vec<Slide> fails { r10n
     let slides: Vec<Slide> = []
     for tok in tokens {
         let (base, page_spec) = split_slide_reference(tok)
-        let asset = resolve_asset(base, assets.clone())?
+        let asset = resolve_asset(base, assets)?
         if !asset.is_pdf {
             if !page_spec.is_empty() {
                 fail r10n.registry.ValidationError {

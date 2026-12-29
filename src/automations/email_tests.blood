@@ -188,24 +188,24 @@ test "run fails cleanly when profile or password is missing" {
         payload.insert("recipients_file", .StrVal("r.csv"))
         payload.insert("body_file", .StrVal("b.txt"))
 
-        let missing_profile = false
-        try {
+        let missing_profile = try {
             let _res = run(payload, doc)?
+            false
         } catch {
-            r10n.registry.ValidationError { .. } => missing_profile = true,
-            SmtpError { .. } => (),
-            std.sys.IoError { .. } => (),
+            r10n.registry.ValidationError { .. } => true,
+            SmtpError { .. } => false,
+            std.sys.IoError { .. } => false,
         }
         assert missing_profile
 
         let doc2 = make_test_doc()
-        let missing_pw = false
-        try {
+        let missing_pw = try {
             let _res = run(payload, doc2)?
+            false
         } catch {
-            SmtpError { .. } => missing_pw = true,
-            r10n.registry.ValidationError { .. } => (),
-            std.sys.IoError { .. } => (),
+            SmtpError { .. } => true,
+            r10n.registry.ValidationError { .. } => false,
+            std.sys.IoError { .. } => false,
         }
         assert missing_pw
     }

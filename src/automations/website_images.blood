@@ -111,7 +111,20 @@ priv fn resolve_abs_url(base_url: http.Url, raw: str) -> Option<str> {
     let resolved = try {
         http.resolve_location(base_url, unescaped)?
     } catch {
-        _ => return .None,
+        http.FetchError.BadUrl { .. }
+        | http.FetchError.Insecure { .. }
+        | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. }
+        | http.FetchError.BadAddress { .. }
+        | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. }
+        | http.FetchError.Timeout {}
+        | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. }
+        | http.FetchError.Tls { .. }
+        | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. }
+        | http.FetchError.Short {} => return .None,
     }
     .Some(strip_fragment(http.url_text(resolved)))
 }
@@ -125,12 +138,17 @@ priv fn parse_descriptor_score(desc: str) -> u64 {
     let num_part = d[0..(d.len() - 1u64)].clone()
     if last == 119u8 {
         // Width descriptor e.g. 1200w
-        let w = std.num.parse_u64(num_part) catch { _ => 0u64 }
+        let w = std.num.parse_u64(num_part) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
         return w * w
     }
     if last == 120u8 {
         // Pixel density descriptor e.g. 2x
-        let s = std.num.parse_f64(num_part) catch { _ => 0.0 }
+        let s = std.num.parse_f64(num_part) catch {
+            std.Malformed { .. } => 0.0,
+        }
         if s > 0.0 {
             return std.f64.round(s * 1_000_000.0).to_u64()
         }
@@ -201,7 +219,20 @@ priv fn add_page_candidate(base_url: http.Url, root_url: http.Url, raw: str, mut
     let resolved = try {
         http.resolve_location(base_url, cleaned)?
     } catch {
-        _ => return,
+        http.FetchError.BadUrl { .. }
+        | http.FetchError.Insecure { .. }
+        | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. }
+        | http.FetchError.BadAddress { .. }
+        | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. }
+        | http.FetchError.Timeout {}
+        | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. }
+        | http.FetchError.Tls { .. }
+        | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. }
+        | http.FetchError.Short {} => return,
     }
     if resolved.scheme != .Http && resolved.scheme != .Https {
         return
@@ -326,12 +357,12 @@ pub fn extract_urls(html_text: str, base_url_str: str, root_url_str: str) -> Ext
     let base_url = try {
         http.parse_url(base_url_str)?
     } catch {
-        _ => return ExtractedUrls { image_urls: [], page_urls: [] },
+        http.BadUrl { .. } => return ExtractedUrls { image_urls: [], page_urls: [] },
     }
     let root_url = try {
         http.parse_url(root_url_str)?
     } catch {
-        _ => return ExtractedUrls { image_urls: [], page_urls: [] },
+        http.BadUrl { .. } => return ExtractedUrls { image_urls: [], page_urls: [] },
     }
 
     let raw_images: Vec<str> = []
@@ -466,7 +497,7 @@ priv fn sanitize_segment(segment: str) -> str {
             prev_dash = true
         }
     }
-    let raw = out.to_str() catch { std.Malformed { .. } => "" }
+    let raw = std.text.from_utf8_lossy(out.view_of())
     let start: u64 = 0u64
     let end: u64 = raw.len()
     while start < end && (raw.byte(start) == 45u8 || raw.byte(start) == 46u8 || raw.byte(start) == 95u8) {
@@ -627,7 +658,9 @@ priv fn convert_and_write(
         let png_opt: Option<Vec<u8>> = try {
             Option.Some(image.png_encode(decoded)?)
         } catch {
-            _ => Option.None,
+            image.Error.Malformed => Option.None,
+            image.Error.Unsupported => Option.None,
+            image.Error.PixelLimit { .. } => Option.None,
         }
         if png_opt is .Some(png_bytes) {
             let tmp_png = std.path.join(page_dir, ".r10n-dl-${index}.png")
@@ -788,7 +821,7 @@ pub fn run(payload: Map<str, r10n.registry.FieldValue>) -> r10n.registry.Automat
         std.sys.Fs.make_dir_all(page_dir)?
 
         let resp_res: Result<http.ClientResponse, str> = try {
-            Result.Ok(http.Client.get(page_url, req_opts.clone())?)
+            Result.Ok(http.Client.get(page_url, req_opts)?)
         } catch {
             e => Result.Err(http.ClientError.describe(e)),
         }
@@ -802,7 +835,7 @@ pub fn run(payload: Map<str, r10n.registry.FieldValue>) -> r10n.registry.Automat
                     continue
                 }
                 resp.text() catch {
-                    _ => {
+                    http.ClientError.Request { .. } | http.ClientError.Response { .. } => {
                         r10n.events.EventSink.emit(.Log {
                             level: "warn",
                             message: "Could not decode UTF-8 HTML from ${page_url}",
@@ -845,7 +878,7 @@ pub fn run(payload: Map<str, r10n.registry.FieldValue>) -> r10n.registry.Automat
             let out_path = std.path.join(page_dir, fname)
 
             let img_resp: Result<http.ClientResponse, str> = try {
-                Result.Ok(http.Client.get(img_url, req_opts.clone())?)
+                Result.Ok(http.Client.get(img_url, req_opts)?)
             } catch {
                 e => Result.Err(http.ClientError.describe(e)),
             }
@@ -859,7 +892,7 @@ pub fn run(payload: Map<str, r10n.registry.FieldValue>) -> r10n.registry.Automat
                         })
                         false
                     } else {
-                        match convert_and_write(resp.bytes(), out_path, page_dir, idx, out_fmt, quality, cwebp_opt.clone()) {
+                        match convert_and_write(resp.bytes(), out_path, page_dir, idx, out_fmt, quality, cwebp_opt) {
                             .Ok(()) => true,
                             .Err(msg) => {
                                 failed += 1u64

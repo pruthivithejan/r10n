@@ -52,7 +52,7 @@ priv fn fea_strip_comments(src: str) -> str {
         }
         out.push_byte(10u8)
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn fea_is_space(b: u8) -> bool {

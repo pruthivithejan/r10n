@@ -500,7 +500,22 @@ priv fn abs_f64(x: f64) -> f64 {
 
 priv fn read_mediabox_size(data: [u8], mut doc: pdf.Doc, page: pdf.PageInfo) -> (f64, f64) {
     let page_dict = pdf.get_obj(data, mut doc, page.obj_num) catch {
-        _err => return (612.0, 792.0),
+        pdf.Error.InvalidHeader
+        | pdf.Error.MissingStartXref
+        | pdf.Error.InvalidXref { .. }
+        | pdf.Error.InvalidTrailer
+        | pdf.Error.InvalidObject { .. }
+        | pdf.Error.InvalidStream { .. }
+        | pdf.Error.UnexpectedEof { .. }
+        | pdf.Error.DepthLimitExceeded
+        | pdf.Error.CycleDetected { .. }
+        | pdf.Error.ObjectNotFound { .. }
+        | pdf.Error.BadDecompress { .. }
+        | pdf.Error.Unsupported { .. }
+        | pdf.Error.InvalidPageTree { .. }
+        | pdf.Error.InvalidPageRange { .. }
+        | pdf.Error.LimitExceeded { .. }
+        | pdf.Error.Syntax { .. } => return (612.0, 792.0),
     }
     let mb_opt = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), page_dict, std.bytes.of_str("MediaBox"))
     let resolved_opt: Option<pdf.ObjId> = match mb_opt {
@@ -511,7 +526,22 @@ priv fn read_mediabox_size(data: [u8], mut doc: pdf.Doc, page: pdf.PageInfo) -> 
         return (612.0, 792.0)
     }
     let mb_res = pdf.resolve_obj(data, mut doc, mb_id) catch {
-        _err => return (612.0, 792.0),
+        pdf.Error.InvalidHeader
+        | pdf.Error.MissingStartXref
+        | pdf.Error.InvalidXref { .. }
+        | pdf.Error.InvalidTrailer
+        | pdf.Error.InvalidObject { .. }
+        | pdf.Error.InvalidStream { .. }
+        | pdf.Error.UnexpectedEof { .. }
+        | pdf.Error.DepthLimitExceeded
+        | pdf.Error.CycleDetected { .. }
+        | pdf.Error.ObjectNotFound { .. }
+        | pdf.Error.BadDecompress { .. }
+        | pdf.Error.Unsupported { .. }
+        | pdf.Error.InvalidPageTree { .. }
+        | pdf.Error.InvalidPageRange { .. }
+        | pdf.Error.LimitExceeded { .. }
+        | pdf.Error.Syntax { .. } => return (612.0, 792.0),
     }
     match pdf.arena_get(doc.arena, mb_res) {
         .Array { start, len } => {
@@ -658,7 +688,7 @@ pub fn preview_pdf_ascii(
         out.push_byte(45u8)
     }
     out.push_byte(43u8)
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn parse_font_weight(weight: str) -> i64 {
@@ -670,7 +700,8 @@ priv fn parse_font_weight(weight: str) -> i64 {
         return 400
     }
     std.num.parse_i64(w) catch {
-        _err => 400,
+        std.Malformed { .. } => 400,
+        std.Overflow { .. } => 400,
     }
 }
 
@@ -902,7 +933,10 @@ priv fn find_prev_startxref(data: [u8]) -> Option<u64> {
                 let parsed = std.num.parse_u64_radix(
                     std.text.from_utf8_slice(data[start..i]) catch { std.Malformed { .. } => return .None },
                     10u8,
-                ) catch { _err => return .None }
+                ) catch {
+                    std.Malformed { .. } => return .None,
+                    std.Overflow { .. } => return .None,
+                }
                 return .Some(parsed)
             }
         }
@@ -1105,7 +1139,22 @@ pub fn fill_single_pdf(
             },
             .Ref { num, gen } => {
                 let resolved = pdf.resolve_obj(template_bytes, mut doc, cid) catch {
-                    _err => cid,
+                    pdf.Error.InvalidHeader
+                    | pdf.Error.MissingStartXref
+                    | pdf.Error.InvalidXref { .. }
+                    | pdf.Error.InvalidTrailer
+                    | pdf.Error.InvalidObject { .. }
+                    | pdf.Error.InvalidStream { .. }
+                    | pdf.Error.UnexpectedEof { .. }
+                    | pdf.Error.DepthLimitExceeded
+                    | pdf.Error.CycleDetected { .. }
+                    | pdf.Error.ObjectNotFound { .. }
+                    | pdf.Error.BadDecompress { .. }
+                    | pdf.Error.Unsupported { .. }
+                    | pdf.Error.InvalidPageTree { .. }
+                    | pdf.Error.InvalidPageRange { .. }
+                    | pdf.Error.LimitExceeded { .. }
+                    | pdf.Error.Syntax { .. } => cid,
                 }
                 match pdf.arena_get(doc.arena, resolved) {
                     .Array { start, len } => {
@@ -1154,7 +1203,22 @@ pub fn fill_single_pdf(
     let existing_font_dict: Option<pdf.ObjId> = .None
     if res_opt is .Some(rid) {
         let res_resolved = pdf.resolve_obj(template_bytes, mut doc, rid) catch {
-            _err => rid,
+            pdf.Error.InvalidHeader
+            | pdf.Error.MissingStartXref
+            | pdf.Error.InvalidXref { .. }
+            | pdf.Error.InvalidTrailer
+            | pdf.Error.InvalidObject { .. }
+            | pdf.Error.InvalidStream { .. }
+            | pdf.Error.UnexpectedEof { .. }
+            | pdf.Error.DepthLimitExceeded
+            | pdf.Error.CycleDetected { .. }
+            | pdf.Error.ObjectNotFound { .. }
+            | pdf.Error.BadDecompress { .. }
+            | pdf.Error.Unsupported { .. }
+            | pdf.Error.InvalidPageTree { .. }
+            | pdf.Error.InvalidPageRange { .. }
+            | pdf.Error.LimitExceeded { .. }
+            | pdf.Error.Syntax { .. } => rid,
         }
         if pdf.arena_get(doc.arena, res_resolved) is .Dict { start: rs, len: rl } {
             let entries = doc.arena.entries()
@@ -1175,7 +1239,22 @@ pub fn fill_single_pdf(
     res_buf.push_str("/Font << ")
     if existing_font_dict is .Some(fid) {
         let f_resolved = pdf.resolve_obj(template_bytes, mut doc, fid) catch {
-            _err => fid,
+            pdf.Error.InvalidHeader
+            | pdf.Error.MissingStartXref
+            | pdf.Error.InvalidXref { .. }
+            | pdf.Error.InvalidTrailer
+            | pdf.Error.InvalidObject { .. }
+            | pdf.Error.InvalidStream { .. }
+            | pdf.Error.UnexpectedEof { .. }
+            | pdf.Error.DepthLimitExceeded
+            | pdf.Error.CycleDetected { .. }
+            | pdf.Error.ObjectNotFound { .. }
+            | pdf.Error.BadDecompress { .. }
+            | pdf.Error.Unsupported { .. }
+            | pdf.Error.InvalidPageTree { .. }
+            | pdf.Error.InvalidPageRange { .. }
+            | pdf.Error.LimitExceeded { .. }
+            | pdf.Error.Syntax { .. } => fid,
         }
         if pdf.arena_get(doc.arena, f_resolved) is .Dict { start: fs, len: fl } {
             let entries = doc.arena.entries()
@@ -1453,7 +1532,7 @@ pub fn run(
         let candidate = "${base}_certificate.pdf"
         let out_path = std.path.join(profile.output_directory, candidate)
         let idx = used_names.lookup(candidate) ?? 0
-        while (std.sys.Fs.exists(out_path) catch { _err => false }) {
+        while (std.sys.Fs.exists(out_path) catch { std.sys.IoError { .. } => false }) {
             idx += 1
             candidate = "${base}_certificate_${idx}.pdf"
             out_path = std.path.join(profile.output_directory, candidate)

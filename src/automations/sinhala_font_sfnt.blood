@@ -235,7 +235,7 @@ priv fn sfnt_decode_utf16be(data: [u8]) -> str {
         }
         let _w = out.push_scalar(u)
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn sfnt_decode_latin1(data: [u8]) -> str {
@@ -243,7 +243,7 @@ priv fn sfnt_decode_latin1(data: [u8]) -> str {
     for i in 0..data.len() {
         let _w = out.push_scalar(data[i].to_u32())
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn sfnt_parse_family_name(name_table: [u8]) -> str fails { FontError } {
@@ -353,7 +353,7 @@ priv fn sfnt_parse_post_names(post: [u8], num_glyphs: u16) -> Vec<str> fails { F
                 for k in 0..slen {
                     sbuf.push_byte(post[pos + k])
                 }
-                let s = sbuf.to_str() catch { std.Malformed { .. } => "" }
+                let s = std.text.from_utf8_lossy(sbuf.view_of())
                 extras.push(s)
                 pos += slen
             }

@@ -380,7 +380,7 @@ priv fn sh_html_escape(s: str) -> str {
             out.push_byte(b)
         }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn sh_fmt_view_box_num(v: f64) -> str {
@@ -423,7 +423,7 @@ priv fn sh_format_legacy_cp(cp: u32) -> str {
     if cp >= 32u32 && cp <= 126u32 {
         let ch = std.bytes.Bytes.new()
         let _w = ch.push_scalar(cp)
-        let s = ch.to_str() catch { std.Malformed { .. } => "" }
+        let s = std.text.from_utf8_lossy(ch.view_of())
         "${key} '${s}'"
     } else {
         key

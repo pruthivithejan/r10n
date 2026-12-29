@@ -185,7 +185,7 @@ test "fill_single_pdf preserves template bytes and appends valid incremental upd
     let pages = pdf.collect_pages(filled, mut doc)?
     let extracted = std.bytes.Bytes.new()
     pdf.extract_all_text(filled, mut doc, pages, mut extracted)?
-    let text = extracted.to_str() catch { std.Malformed { .. } => "" }
+    let text = std.text.from_utf8_lossy(extracted.view_of())
     assert(text.contains("A Very Long Recipient"))
     assert(text.contains("Finalist"))
 }

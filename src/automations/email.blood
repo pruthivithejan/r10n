@@ -54,7 +54,7 @@ pub fn normalize_name_for_matching(name: str) -> str {
             out.push_byte(std.text.ascii_lower(b))
         }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Finds a matching certificate file path for `name` inside `cert_files`
@@ -102,7 +102,7 @@ priv fn sanitize_header(s: str) -> str {
             out.push_byte(b)
         }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Sanitizes an envelope address by removing CR, LF, NUL, and angle brackets.
@@ -114,7 +114,7 @@ priv fn sanitize_addr(s: str) -> str {
             out.push_byte(b)
         }
     }
-    let cleaned = out.to_str() catch { std.Malformed { .. } => "" }
+    let cleaned = std.text.from_utf8_lossy(out.view_of())
     cleaned.trim()
 }
 
@@ -132,7 +132,7 @@ priv fn sanitize_filename(name: str) -> str {
             out.push_byte(b)
         }
     }
-    let raw = out.to_str() catch { std.Malformed { .. } => "" }
+    let raw = std.text.from_utf8_lossy(out.view_of())
     let cleaned = raw.trim()
     if cleaned.is_empty() {
         "attachment.bin"
@@ -241,7 +241,7 @@ pub fn build_mime_message(msg: MimeMessage) -> str {
     out.push_str(boundary)
     out.push_str("--\r\n")
 
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Applies RFC 5321 §4.5.2 dot-stuffing and appends the DATA terminator (`\r\n.\r\n`).
@@ -371,7 +371,12 @@ priv fn wait_fd(fd: std.os.BorrowedFd, want_write: bool, deadline_ns: u64) needs
         io_err => .Err(io_err),
     }
     if reg_res is .Err(io_err) {
-        let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+        let _closed = try {
+            std.sys.Poll.close(mut poller)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
         fail redact_smtp_err("poll register failed: ${io_err}")
     }
     let events: Vec<std.sys.PollEvent> = []
@@ -381,7 +386,12 @@ priv fn wait_fd(fd: std.os.BorrowedFd, want_write: bool, deadline_ns: u64) needs
     } catch {
         io_err => .Err(io_err),
     }
-    let _ = try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () }
+    let _closed = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
     match wait_res {
         .Ok(count) => {
             if count == 0 {
@@ -413,7 +423,12 @@ priv fn upgrade_to_tls(
         tls.ServerName.parse(server_host)?
     } catch {
         tls.BadServerName {} => {
-            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            let _closed = try {
+                std.sys.Net.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
             fail SmtpError { message: "invalid TLS server name" }
         },
     }
@@ -421,7 +436,12 @@ priv fn upgrade_to_tls(
         tls.TrustStore.system()?
     } catch {
         err => {
-            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            let _closed = try {
+                std.sys.Net.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
             fail redact_smtp_err(tls_err_msg(err))
         },
     }
@@ -429,7 +449,12 @@ priv fn upgrade_to_tls(
         std.sys.Random.bytes(32)?
     } catch {
         std.os.Errno { .. } => {
-            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            let _closed = try {
+                std.sys.Net.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
             fail SmtpError { message: "failed to gather randomness for TLS handshake" }
         },
     }
@@ -437,7 +462,12 @@ priv fn upgrade_to_tls(
         parse_seed_32(seed_vec)?
     } catch {
         e => {
-            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            let _closed = try {
+                std.sys.Net.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
             fail e
         },
     }
@@ -448,7 +478,12 @@ priv fn upgrade_to_tls(
         io_err => .Err(io_err),
     }
     if nb_res is .Err(io_err) {
-        let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+        let _closed = try {
+            std.sys.Net.close(move fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
         fail redact_smtp_err("failed to configure non-blocking socket: ${io_err}")
     }
     let now = std.sys.Clock.wall()
@@ -926,7 +961,12 @@ priv fn smtp_send_plain_session(
     expect_code(bcode, 250, btext)?
 
     let quit_cmd = std.bytes.of_str("QUIT\r\n")
-    let _ = try { plain_send_all(fd, quit_cmd.view_of())? } catch { SmtpError { .. } => () }
+    let _quit_ok = try {
+        plain_send_all(fd, quit_cmd.view_of())?
+        true
+    } catch {
+        SmtpError { .. } => false,
+    }
 }
 
 priv fn smtp_send_once(
@@ -962,14 +1002,24 @@ priv fn smtp_send_once(
     let ehlo_text = match greet_res {
         .Ok(t) => t,
         .Err(e) => {
-            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            let _closed = try {
+                std.sys.Net.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
             fail e
         },
     }
 
     if profile.use_tls {
         if !ehlo_has_token(ehlo_text, "STARTTLS") {
-            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            let _closed = try {
+                std.sys.Net.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
             fail SmtpError { message: "SMTP server does not advertise STARTTLS" }
         }
         let st_res: Result<(), SmtpError> = try {
@@ -982,11 +1032,21 @@ priv fn smtp_send_once(
             e => .Err(e),
         }
         if st_res is .Err(e) {
-            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            let _closed = try {
+                std.sys.Net.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
             fail e
         }
         if rx.len() > 0 {
-            let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+            let _closed = try {
+                std.sys.Net.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
             fail SmtpError { message: "unexpected buffered plaintext bytes after STARTTLS" }
         }
         let tls_rx = std.bytes.Bytes.new()
@@ -1001,7 +1061,12 @@ priv fn smtp_send_once(
     } catch {
         e => .Err(e),
     }
-    let _ = try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+    let _closed = try {
+        std.sys.Net.close(move fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
     if plain_res is .Err(e) {
         fail e
     }
@@ -1057,11 +1122,7 @@ priv fn parse_recipients_csv(csv_text: str) -> Vec<Recipient> fails { r10n.regis
     let name_col: Option<u64> = .None
     let email_col: Option<u64> = .None
     for i in 0..rec.len() {
-        let col_raw = try {
-            std.text.from_utf8_slice(rec.field(i))?
-        } catch {
-            std.Malformed { .. } => "",
-        }
+        let col_raw = std.text.from_utf8_lossy(rec.field(i))
         let col_str = col_raw.trim()
         let lower = std.text.ascii_lower_str(col_str)
         if lower == "name" && name_col is .None {
@@ -1091,17 +1152,9 @@ priv fn parse_recipients_csv(csv_text: str) -> Vec<Recipient> fails { r10n.regis
         if n_idx >= rec.len() || e_idx >= rec.len() {
             continue
         }
-        let name_raw = try {
-            std.text.from_utf8_slice(rec.field(n_idx))?
-        } catch {
-            std.Malformed { .. } => "",
-        }
+        let name_raw = std.text.from_utf8_lossy(rec.field(n_idx))
         let name = name_raw.trim()
-        let email_raw = try {
-            std.text.from_utf8_slice(rec.field(e_idx))?
-        } catch {
-            std.Malformed { .. } => "",
-        }
+        let email_raw = std.text.from_utf8_lossy(rec.field(e_idx))
         let email = email_raw.trim()
         if !name.is_empty() && !email.is_empty() {
             recipients.push(Recipient { name, email })
