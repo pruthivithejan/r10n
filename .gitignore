@@ -1,69 +1,26 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-.cache/
-.pytest_cache/
-tmp/
+# Local legacy reference copy
+old/
 
-# Virtual Environment
-.venv/
-.direnv/
-venv/
-ENV/
+# Blood build outputs, compiler stores, and release bundles
+/r10n
+/dist/
+.blood/
+blood-out/
+target/
+site/.blood-web/
+site/target/
+site/dist/
+*.tmp
 
-# IDE
+# Runtime outputs
+r10n-output/
+*.vcf
+
+# Secrets, editor, and OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db
 .idea/
 *.swp
 *.swo
-
-# Enviroment Variables
-.env
-.plans/
-
-# Operating System
-.DS_Store
-Thumbs.db
-
-# Project specific
-*.vcf
-
-# uv.lock and go.sum are committed reproducibility inputs.
-
-
-# Ruff Cache
-.ruff_cache/
-
-# Documentation
-site/
-htmlcov/
-
-local/
-templates/
-workspace/
-# Test coverage
-.coverage
-
-# Native shell and generated frozen backend
-/r10n
-internal/backend/payload/backend.bin
-
-r10n-output/
-/crush/
