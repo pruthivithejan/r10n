@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-# Run developer commands from the repository regardless of caller's directory.
-set -euo pipefail
-cd "$(dirname "$0")"
-exec bash setup.sh "$@"

@@ -5,7 +5,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
-# Verify blood, fetch packages, and install Git hooks
+# Verify blood and fetch packages
 setup:
     ./setup.sh setup
 

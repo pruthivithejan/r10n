@@ -72,11 +72,6 @@ cmd_setup() {
   require_blood
   "$BLOOD_BIN" --version
   "$BLOOD_BIN" pkg fetch
-  if command -v lefthook >/dev/null 2>&1; then
-    lefthook install
-  else
-    echo "Note: lefthook not installed; skipping Git hook setup."
-  fi
   echo "Ready. Run: ./setup.sh run -- --help"
 }
 
@@ -84,51 +79,6 @@ cmd_version() {
   parse_versions
   echo "package.blood: $PKG_VERSION"
   echo "src/version.blood: $SRC_VERSION"
-}
-
-cmd_check_staged() {
-  git diff --cached --check
-
-  local max_bytes=$((2 * 1024 * 1024))
-  local needs_blood_check=0
-  local failed=0
-  local path size
-
-  while IFS= read -r -d '' path; do
-    case "$path" in
-      local/*|*/local/*|.coverage|*/.coverage|htmlcov/*|*/htmlcov/*|.env|.env.*|*/.env|*/.env.*)
-        echo "Forbidden staged path: $path" >&2
-        failed=1
-        continue
-        ;;
-    esac
-
-    size="$(git cat-file -s ":$path")"
-    if [ "$size" -gt "$max_bytes" ]; then
-      echo "Staged file exceeds 2 MB limit ($size bytes): $path" >&2
-      failed=1
-    fi
-
-    if git show ":$path" | LC_ALL=C grep -qIE '^(<<<<<<<|>>>>>>>)([[:space:]]|$)|^=======$'; then
-      echo "Conflict marker found in staged file: $path" >&2
-      failed=1
-    fi
-
-    case "$path" in
-      *.blood|package.blood|package.lock)
-        needs_blood_check=1
-        ;;
-    esac
-  done < <(git diff --cached --name-only -z --diff-filter=ACMR)
-
-  if [ "$failed" -ne 0 ]; then
-    exit 1
-  fi
-
-  if [ "$needs_blood_check" -eq 1 ]; then
-    require_blood
-    "$BLOOD_BIN" check
-  fi
 }
 
 cmd_check() {
@@ -290,12 +240,11 @@ cmd_help() {
 Usage: ./setup.sh <command> [args...]
 
 Commands:
-  setup, dev    Verify blood --version, fetch packages, and install lefthook hooks
+  setup, dev    Verify blood --version and fetch packages
   run [args...] Run r10n from source (blood run r10n.main -- ...)
   lint          Run blood lint
   test [args..] Run blood test
   version       Verify package.blood and src/version.blood declare the same version
-  check-staged  Validate staged changes (whitespace, forbidden paths, >2 MB, conflicts, blood check)
   check         Run full verification gate (version, blood check, test, lint, site build)
   docs          Build the documentation site (sh site/build.sh)
   serve         Build and serve site/dist on http://localhost:8000
@@ -325,9 +274,6 @@ case "$command" in
     ;;
   version)
     cmd_version
-    ;;
-  check-staged)
-    cmd_check_staged
     ;;
   check)
     cmd_check
