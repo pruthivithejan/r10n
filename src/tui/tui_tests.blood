@@ -1,0 +1,361 @@
+namespace r10n.tui
+
+test "theme prefs precedence" {
+    let doc = r10n.settings.defaults()
+    doc.theme = "light"
+    doc.accessible = false
+    doc.reduced_motion = true
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("R10N_THEME", "dark")
+        std.sys.Env.Test.set("R10N_ACCESSIBLE", "1")
+        let p = resolve_prefs(doc, false, false)
+        assert p.palette == .Dark
+        assert p.accessible
+        assert p.reduced_motion
+    }
+
+    let doc2 = r10n.settings.defaults()
+    provide { std.sys.Env.Empty } {
+        let p2 = resolve_prefs(doc2, true, true)
+        assert p2.accessible
+        assert p2.reduced_motion
+        assert p2.palette == .Dark
+    }
+}
+
+test "theme hex colors match brand" {
+    assert(color_neon() == ui.tokens.PackedColor.rgb(0x12u8, 0xf7u8, 0xd6u8))
+    assert(color_secondary() == ui.tokens.PackedColor.rgb(0x00u8, 0xd1u8, 0xffu8))
+    assert(color_electric_blue() == ui.tokens.PackedColor.rgb(0x00u8, 0x7bu8, 0xffu8))
+    assert(color_dark_bg() == ui.tokens.PackedColor.rgb(0x0bu8, 0x13u8, 0x20u8))
+    assert(color_light_fg() == ui.tokens.PackedColor.rgb(0xf8u8, 0xfau8, 0xffu8))
+    assert(color_light_accent() == ui.tokens.PackedColor.rgb(0x00u8, 0x58u8, 0xb8u8))
+    assert(color_light_panel() == ui.tokens.PackedColor.rgb(0xe4u8, 0xe8u8, 0xeeu8))
+    assert(color_dark_panel() == ui.tokens.PackedColor.rgb(0x25u8, 0x2cu8, 0x3au8))
+    assert(color_light_chrome() == ui.tokens.PackedColor.rgb(0x5cu8, 0x66u8, 0x73u8))
+    assert(color_dark_chrome() == ui.tokens.PackedColor.rgb(0x8bu8, 0x96u8, 0xa5u8))
+}
+
+test "launcher home renders header logo recent and footer" {
+    let catalog = r10n.registry.list_automations()
+    let recent: Vec<str> = ["images", "fill-pdfs", "email"]
+    let prefs = Prefs {}
+    let state = new_launcher_state(catalog, recent, "~/Projects/demo", prefs)
+
+    let app = tui.TestApp.new<LauncherMsg>(80u16, 24u16)
+    let _ = app.draw { mut v => draw_launcher(state, mut v) }
+    assert(app.contains("r10n"))
+    assert(app.contains("v${r10n.version.VERSION}"))
+    assert(app.contains("\\__\\"))
+    assert(app.contains("██████"))
+    assert(app.contains("~/Projects/demo"))
+    assert(app.contains("Recent"))
+    assert(app.contains("/images"))
+    assert(app.contains("/fill-pdfs"))
+    assert(app.contains("/email"))
+    assert(app.contains("/ commands · ctrl+c quit"))
+
+    // Narrow height (< 14) hides the 5-line ASCII logo.
+    let small = tui.TestApp.new<LauncherMsg>(80u16, 12u16)
+    let _ = small.draw { mut v => draw_launcher(state, mut v) }
+    assert(small.contains("r10n"))
+    assert(!small.contains("██████"))
+}
+
+test "launcher command dialog opens filters and expands" {
+    let catalog = r10n.registry.list_automations()
+    let state = new_launcher_state(catalog, [], "~/work", Prefs {})
+
+    // Pressing '/' opens the command dialog.
+    let open_act = handle_launcher_key(
+        mut state,
+        terminal.Event.Key { code: 47u32, mods: 0u8, kind: terminal.KEY_PRESS },
+    )
+    assert(open_act == .Redraw)
+    assert(state.dialog_open)
+
+    let app = tui.TestApp.new<LauncherMsg>(80u16, 24u16)
+    let _ = app.draw { mut v => draw_launcher(state, mut v) }
+    assert(app.contains("Automations"))
+    assert(app.contains("Design"))
+    assert(app.contains("Documents"))
+    assert(app.contains("Network"))
+    assert(app.contains("Utilities"))
+
+    // Fuzzy query "snhfnt" should match sinhala-font and auto-expand Design.
+    state.query = "snhfnt"
+    let rows = launcher_tree_rows(state)
+    let found_sinhala = false
+    let design_expanded = false
+    for i in 0..rows.len() {
+        if rows[i].is_group && rows[i].category == "Design" && rows[i].expanded {
+            design_expanded = true
+        }
+        if !rows[i].is_group && rows[i].id == "sinhala-font" {
+            found_sinhala = true
+        }
+    }
+    assert(design_expanded)
+    assert(found_sinhala)
+
+    let _ = app.draw { mut v => draw_launcher(state, mut v) }
+    assert(app.contains("/sinhala-font"))
+
+    // Substring query "pdf" matches fill-pdfs and auto-expands Documents.
+    state.query = "pdf"
+    let _ = app.draw { mut v => draw_launcher(state, mut v) }
+    assert(app.contains("Documents"))
+    assert(app.contains("/fill-pdfs"))
+}
+
+test "launcher quit modal opens cancels and confirms" {
+    let catalog = r10n.registry.list_automations()
+    let state = new_launcher_state(catalog, [], "~", Prefs {})
+
+    // First Ctrl+C opens modal.
+    let a1 = handle_launcher_key(
+        mut state,
+        terminal.Event.Key { code: 99u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS },
+    )
+    assert(a1 == .Redraw)
+    assert(state.quit_confirm)
+
+    let app = tui.TestApp.new<LauncherMsg>(80u16, 24u16)
+    let _ = app.draw { mut v => draw_launcher(state, mut v) }
+    assert(app.contains("Are you sure you want to quit?"))
+    assert(app.contains("No"))
+    assert(app.contains("Yes"))
+
+    // Esc cancels quit modal.
+    let a2 = handle_launcher_key(
+        mut state,
+        terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS },
+    )
+    assert(a2 == .Redraw)
+    assert(!state.quit_confirm)
+    assert(!state.cancelled)
+
+    // Ctrl+C twice confirms quit.
+    let _ = handle_launcher_key(
+        mut state,
+        terminal.Event.Key { code: 99u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS },
+    )
+    let a3 = handle_launcher_key(
+        mut state,
+        terminal.Event.Key { code: 99u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS },
+    )
+    assert(a3 == .Quit)
+    assert(state.cancelled)
+}
+
+test "exit banner contains thanks and wordmark" {
+    let banner = exit_banner(Prefs {})
+    assert(banner.contains("r10n"))
+    assert(banner.contains("v${r10n.version.VERSION}"))
+    assert(banner.contains("Thanks for using r10n."))
+    assert(banner.contains("██████"))
+}
+
+test "path picker filters toggles hidden and navigates parent" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/sub")?
+        std.sys.Fs.write("/work/recipients.csv", std.bytes.of_str("name,email\n"))?
+        std.sys.Fs.write("/work/notes.txt", std.bytes.of_str("hello\n"))?
+        std.sys.Fs.write("/work/image.png", std.bytes.of_str("png"))?
+        std.sys.Fs.write("/work/.secret.csv", std.bytes.of_str("hidden\n"))?
+
+        let exts: Vec<str> = [".csv", ".txt"]
+        let entries = load_dir_entries("/work", .File, exts, false, true, "/work/recipients.csv")
+        let labels: Vec<str> = []
+        for i in 0..entries.len() { labels.push(entries[i].label.clone()) }
+        assert labels.contains("Skip this input")
+        assert labels.contains("Use default · /work/recipients.csv")
+        assert labels.contains("../  Parent folder")
+        assert labels.contains("recipients.csv")
+        assert labels.contains("notes.txt")
+        assert labels.contains("sub/")
+        assert !labels.contains("image.png")
+        assert !labels.contains(".secret.csv")
+
+        // Toggle dotfiles ON shows .secret.csv.
+        let picker = new_path_picker("/work", .File, exts, false, "")
+        let _ = update_path_picker(mut picker, .ToggleHidden)
+        assert picker.show_hidden
+        let has_hidden = false
+        for i in 0..picker.entries.len() {
+            if picker.entries[i].label == ".secret.csv" {
+                has_hidden = true
+            }
+        }
+        assert has_hidden
+
+        // Draw path picker headlessly.
+        let app = tui.TestApp.new<PathMsg>(80u16, 20u16)
+        let _ = app.draw { mut v => draw_path_picker(picker, mut v) }
+        assert app.contains("recipients.csv")
+        assert app.contains("Formats · .csv, .txt")
+
+        // Parent nav moves from /work/sub to /work.
+        assert parent_dir("/work/sub") == "/work"
+        assert parent_dir("/") == "/"
+        let sub_picker = new_path_picker("/work/sub", .Directory, [], false, "")
+        let _ = update_path_picker(mut sub_picker, .Parent)
+        assert sub_picker.current_dir == "/work"
+    }
+}
+
+test "task page rail responsive and step statuses" {
+    let .Some(meta) = r10n.registry.find_automation("sinhala-font") else {
+        assert false
+        return
+    }
+    let doc = r10n.settings.defaults()
+    let state = new_task_page(meta, doc, Prefs {}, "~/fonts")
+
+    // Step 0 is active ("›"), step 1 & 2 are nullable empty ("·"), step 3 has default ("✓").
+    assert(step_status(state, 0) == "›")
+    assert(step_status(state, 1) == "·")
+    assert(step_status(state, 2) == "·")
+    assert(step_status(state, 3) == "✓")
+
+    // Moving to step 3 leaves required step 0 empty -> "!".
+    state.step = 3
+    assert(step_status(state, 0) == "!")
+    assert(step_status(state, 3) == "›")
+
+    // Setting step 0 valid flips it to "✓".
+    state.values.insert("input_file", "/fonts/legacy.ttf")
+    assert(step_status(state, 0) == "✓")
+
+    // Wide terminal (>= 72 cols) shows right rail with Steps & Setup.
+    let wide = tui.TestApp.new<TaskMsg>(80u16, 24u16)
+    let _ = wide.draw { mut v => draw_task_page(state, mut v) }
+    assert(rail_width_for(80) >= 24 && rail_width_for(80) <= 34)
+    assert(wide.contains("Steps"))
+    assert(wide.contains("Setup"))
+    assert(wide.contains("Step 4/4"))
+
+    // Narrow terminal (< 72 cols) hides right rail.
+    let narrow = tui.TestApp.new<TaskMsg>(60u16, 24u16)
+    let _ = narrow.draw { mut v => draw_task_page(state, mut v) }
+    assert(rail_width_for(60) == 0)
+    assert(!narrow.contains("Steps"))
+    assert(narrow.contains("Step 4/4"))
+}
+
+test "progress events rolling logs motion and tables" {
+    let st = new_progress_state("Optimize images", true)
+    apply_event(mut st, .Started { protocol: 2, automation: "images", input_fields: ["input_directory"] })
+    assert(st.status_text == "Running")
+
+    apply_event(mut st, .Progress {
+        current: 3,
+        total: 6,
+        has_total: true,
+        message: "Compressing photo.png",
+        stage: "encode",
+    })
+    assert(st.has_total)
+    assert(st.current == 3)
+    assert(st.total == 6)
+    assert(st.status_text == "Compressing photo.png")
+
+    for i in 1..=9 {
+        apply_event(mut st, .Log { level: "info", message: "log line $i" })
+    }
+    assert(st.logs.len() == 6)
+    assert(st.logs[0] == "log line 4")
+    assert(st.logs[5] == "log line 9")
+
+    // Reduced motion shows static "•" marker instead of braille spinner.
+    let app_rm = tui.TestApp.new<ProgressMsg>(80u16, 20u16)
+    let _ = app_rm.draw { mut v => draw_progress(st, mut v) }
+    assert(app_rm.contains("Optimize images"))
+    assert(app_rm.contains("• Compressing photo.png"))
+    assert(app_rm.contains("50%"))
+    assert(app_rm.contains("log line 4"))
+    assert(app_rm.contains("log line 9"))
+    assert(!app_rm.contains("log line 1"))
+    assert(app_rm.contains("Ctrl+C or Esc: cancel the active automation"))
+
+    // Motion enabled shows spinner glyph.
+    let st_anim = new_progress_state("Optimize images", false)
+    st_anim.status_text = "Working"
+    let app_anim = tui.TestApp.new<ProgressMsg>(80u16, 20u16)
+    let _ = app_anim.draw { mut v => draw_progress(st_anim, mut v) }
+    assert(app_anim.contains("${tui.kit.spinner_glyph(0)} Working"))
+    assert(!app_anim.contains("• Working"))
+
+    // Review and results table formatters.
+    let .Some(meta) = r10n.registry.find_automation("contacts") else {
+        assert false
+        return
+    }
+    let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+    payload.insert("input_file", .StrVal("/tmp/phones.txt"))
+    payload.insert("prefix", .StrVal("Team"))
+    let review = format_review_table(meta, payload)
+    assert(review.contains("Review Generate contacts"))
+    assert(review.contains("/tmp/phones.txt"))
+    assert(review.contains("Team"))
+
+    let res = r10n.registry.AutomationResult {
+        success: true,
+        status: "ok",
+        summary: [("contacts_created", "42")],
+        artifacts: ["/tmp/contacts.vcf"],
+        raw_json: "{}",
+    }
+    let table = format_results_table(res)
+    assert(table.contains("Results"))
+    assert(table.contains("contacts created"))
+    assert(table.contains("42"))
+    assert(table.contains("Artifact: /tmp/contacts.vcf"))
+}
+
+test "settings prompts work with capture stdio" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        assert prompt_confirm("Continue?", false)
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("light\ny\nn\n/tmp/out\n")
+        let .Some(doc) = prompt_setup_document(r10n.settings.defaults()) else {
+            assert false
+            return
+        }
+        assert doc.theme == "light"
+        assert doc.accessible
+        assert !doc.reduced_motion
+        assert doc.output_directory == "/tmp/out"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("smtp.example.com\n587\nsender@example.com\nHello\ny\n")
+        let .Some(smtp) = prompt_smtp_profile("work", .None) else {
+            assert false
+            return
+        }
+        assert smtp.smtp_server == "smtp.example.com"
+        assert smtp.smtp_port == 587
+        assert smtp.email == "sender@example.com"
+        assert smtp.subject == "Hello"
+        assert smtp.use_tls
+
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Stdio.Capture.feed_text("Name\n120\n340\n18\ncenter\nbold\n0\n\n")
+        let .Some(fields) = prompt_pdf_wizard_fields() else {
+            assert false
+            return
+        }
+        let .Some(f) = fields.get_view("Name") else {
+            assert false
+            return
+        }
+        assert f.x == 120.0
+        assert f.y == 340.0
+        assert f.font_size == 18.0
+        assert f.alignment == "center"
+        assert f.font_weight == "bold"
+    }
+}
