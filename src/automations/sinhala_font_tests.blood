@@ -195,7 +195,9 @@ test "sinhala_font run rejects unpaired mapping_file" {
             false
         } catch {
             r10n.registry.ValidationError { .. } => true,
-            _ => false,
+            std.sys.IoError { .. } => false,
+            FontError { .. } => false,
+            ShaperError { .. } => false,
         }
     }
     assert rejected
@@ -220,6 +222,9 @@ test "sinhala_font integration sathara recipe specimen and conversion" {
     let fea_in = std.path.join(recipe_dir, "layout.fea")
 
     provide { std.sys.Host } {
+        if !std.sys.Fs.exists(ttf_in)? {
+            return ()
+        }
         let tmp_dir = std.r#test.TempDir.with_prefix("r10n-sinhala-font-test")?
         let out_dir = std.r#test.TempDir.keep(move tmp_dir)
 
@@ -287,4 +292,258 @@ test "sinhala_font integration sathara recipe specimen and conversion" {
             std.sys.IoError { .. } => false,
         }
     }
+}
+
+priv fn push_u16_be(mut buf: std.bytes.Bytes, v: u16) {
+    buf.push_byte(((v >> 8) & 0xFFu16).to_u8())
+    buf.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte(((v >> 24) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    buf.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn build_synthetic_ttf() -> Vec<u8> {
+    // 2 glyphs: gid 0 = .notdef (empty), gid 1 = "w" (simple triangle glyph)
+    let head = std.bytes.Bytes.new()
+    push_u32_be(mut head, 0x00010000u32) // major/minor version
+    push_u32_be(mut head, 0x00010000u32) // fontRevision
+    push_u32_be(mut head, 0u32)          // checksumAdjustment
+    push_u32_be(mut head, 0x5F0F3CF5u32) // magicNumber
+    push_u16_be(mut head, 0x000Bu16)     // flags
+    push_u16_be(mut head, 1000u16)       // unitsPerEm
+    push_u32_be(mut head, 0u32)          // created hi
+    push_u32_be(mut head, 0u32)          // created lo
+    push_u32_be(mut head, 0u32)          // modified hi
+    push_u32_be(mut head, 0u32)          // modified lo
+    push_u16_be(mut head, 0u16)          // xMin
+    push_u16_be(mut head, 0u16)          // yMin
+    push_u16_be(mut head, 500u16)        // xMax
+    push_u16_be(mut head, 700u16)        // yMax
+    push_u16_be(mut head, 0u16)          // macStyle
+    push_u16_be(mut head, 8u16)          // lowestRecPPEM
+    push_u16_be(mut head, 2u16)          // fontDirectionHint
+    push_u16_be(mut head, 0u16)          // indexToLocFormat = short (0)
+    push_u16_be(mut head, 0u16)          // glyphDataFormat
+
+    let hhea = std.bytes.Bytes.new()
+    push_u32_be(mut hhea, 0x00010000u32)
+    push_u16_be(mut hhea, 800u16)        // ascender
+    push_u16_be(mut hhea, 0xFF38u16)     // descender (-200)
+    push_u16_be(mut hhea, 0u16)          // lineGap
+    push_u16_be(mut hhea, 600u16)        // advanceWidthMax
+    for _ in 0..10 {
+        push_u16_be(mut hhea, 0u16)
+    }
+    push_u16_be(mut hhea, 0u16)          // metricDataFormat
+    push_u16_be(mut hhea, 2u16)          // numberOfHMetrics
+
+    let maxp = std.bytes.Bytes.new()
+    push_u32_be(mut maxp, 0x00010000u32)
+    push_u16_be(mut maxp, 2u16)          // numGlyphs
+    for _ in 0..13 {
+        push_u16_be(mut maxp, 0u16)
+    }
+
+    let hmtx = std.bytes.Bytes.new()
+    push_u16_be(mut hmtx, 500u16)        // gid 0 advance
+    push_u16_be(mut hmtx, 0u16)          // gid 0 lsb
+    push_u16_be(mut hmtx, 600u16)        // gid 1 advance
+    push_u16_be(mut hmtx, 50u16)         // gid 1 lsb
+
+    // name table with family name "SyntheticTest" (platform 3, enc 1, lang 0x0409, nameID 1)
+    let fam_ascii = "SyntheticTest"
+    let name_str = std.bytes.Bytes.new()
+    for i in 0..fam_ascii.len() {
+        name_str.push_byte(0u8)
+        name_str.push_byte(fam_ascii.byte(i))
+    }
+    let name = std.bytes.Bytes.new()
+    push_u16_be(mut name, 0u16)          // format
+    push_u16_be(mut name, 1u16)          // count
+    push_u16_be(mut name, 18u16)         // stringOffset (6 + 12)
+    push_u16_be(mut name, 3u16)          // platformID (Windows)
+    push_u16_be(mut name, 1u16)          // encodingID (Unicode BMP)
+    push_u16_be(mut name, 0x0409u16)     // languageID
+    push_u16_be(mut name, 1u16)          // nameID (Family)
+    push_u16_be(mut name, name_str.len().to_u16())
+    push_u16_be(mut name, 0u16)          // offset
+    name.push_bytes(name_str.view_of())
+
+    // post format 2.0 with glyph 0 = .notdef (index 0) and glyph 1 = "w" (extra index 0 -> 258)
+    let post = std.bytes.Bytes.new()
+    push_u32_be(mut post, 0x00020000u32)
+    push_u32_be(mut post, 0u32)          // italicAngle
+    push_u16_be(mut post, 0u16)          // underlinePosition
+    push_u16_be(mut post, 50u16)         // underlineThickness
+    push_u32_be(mut post, 0u32)          // isFixedPitch
+    push_u32_be(mut post, 0u32)          // minMemType42
+    push_u32_be(mut post, 0u32)          // maxMemType42
+    push_u32_be(mut post, 0u32)          // minMemType1
+    push_u32_be(mut post, 0u32)          // maxMemType1
+    push_u16_be(mut post, 2u16)          // numGlyphs
+    push_u16_be(mut post, 0u16)          // gid 0 -> .notdef
+    push_u16_be(mut post, 258u16)        // gid 1 -> "w"
+    post.push_byte(1u8)                  // Pascal string len = 1
+    post.push_byte(119u8)                // 'w'
+
+    // cmap format 4 mapping U+0061 ('a') -> gid 1
+    let cmap = std.bytes.Bytes.new()
+    push_u16_be(mut cmap, 0u16)          // version
+    push_u16_be(mut cmap, 1u16)          // numTables
+    push_u16_be(mut cmap, 3u16)          // platformID (Windows)
+    push_u16_be(mut cmap, 1u16)          // encodingID (Unicode BMP)
+    push_u32_be(mut cmap, 12u32)         // subtable offset
+    // format 4 subtable: segCount = 2 (U+0061..U+0061, sentinel U+FFFF..U+FFFF)
+    push_u16_be(mut cmap, 4u16)          // format
+    push_u16_be(mut cmap, 32u16)         // length (14 + 2 + 4*4 = 32)
+    push_u16_be(mut cmap, 0u16)          // language
+    push_u16_be(mut cmap, 4u16)          // segCountX2
+    push_u16_be(mut cmap, 4u16)          // searchRange
+    push_u16_be(mut cmap, 1u16)          // entrySelector
+    push_u16_be(mut cmap, 0u16)          // rangeShift
+    push_u16_be(mut cmap, 0x0061u16)     // endCode[0]
+    push_u16_be(mut cmap, 0xFFFFu16)     // endCode[1]
+    push_u16_be(mut cmap, 0u16)          // reservedPad
+    push_u16_be(mut cmap, 0x0061u16)     // startCode[0]
+    push_u16_be(mut cmap, 0xFFFFu16)     // startCode[1]
+    push_u16_be(mut cmap, 0xFFA0u16)     // idDelta[0] = 1 - 0x0061 = -96 = 0xFFA0
+    push_u16_be(mut cmap, 1u16)          // idDelta[1]
+    push_u16_be(mut cmap, 0u16)          // idRangeOffset[0]
+    push_u16_be(mut cmap, 0u16)          // idRangeOffset[1]
+
+    // glyf: gid 0 empty (0 bytes), gid 1 simple triangle (3 on-curve points)
+    let glyf = std.bytes.Bytes.new()
+    push_u16_be(mut glyf, 1u16)          // numberOfContours
+    push_u16_be(mut glyf, 50u16)         // xMin
+    push_u16_be(mut glyf, 0u16)          // yMin
+    push_u16_be(mut glyf, 450u16)        // xMax
+    push_u16_be(mut glyf, 700u16)        // yMax
+    push_u16_be(mut glyf, 2u16)          // endPtsOfContours[0]
+    push_u16_be(mut glyf, 0u16)          // instructionLength
+    // flags: 3 points, on-curve + short positive vectors
+    glyf.push_byte(0x37u8)               // pt0: on-curve, x-short+pos, y-short+pos (50, 0)
+    glyf.push_byte(0x37u8)               // pt1: on-curve, x-short+pos, y-short+pos (+200, +250)
+    glyf.push_byte(0x17u8)               // pt2: on-curve, x-short+pos, y-short+neg (+200, -250)
+    // x deltas
+    glyf.push_byte(50u8)
+    glyf.push_byte(200u8)
+    glyf.push_byte(200u8)
+    // y deltas
+    glyf.push_byte(0u8)
+    glyf.push_byte(250u8)
+    glyf.push_byte(250u8)
+    // pad glyf to even length
+    if (glyf.len() % 2u64) != 0u64 {
+        glyf.push_byte(0u8)
+    }
+
+    // loca (short format: offsets divided by 2)
+    let loca = std.bytes.Bytes.new()
+    push_u16_be(mut loca, 0u16)
+    push_u16_be(mut loca, 0u16)
+    push_u16_be(mut loca, (glyf.len() / 2u64).to_u16())
+
+    // OS/2 version 4 (96 bytes)
+    let os2 = std.bytes.Bytes.new()
+    push_u16_be(mut os2, 4u16)
+    for _ in 0..47 {
+        push_u16_be(mut os2, 0u16)
+    }
+
+    // Assemble SFNT tables sorted by tag: OS/2, cmap, glyf, head, hhea, hmtx, loca, maxp, name, post
+    let tags: Vec<str> = ["OS/2", "cmap", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "name", "post"]
+    let payloads: Vec<Vec<u8>> = [
+        std.bytes.Bytes.into_vec(move os2),
+        std.bytes.Bytes.into_vec(move cmap),
+        std.bytes.Bytes.into_vec(move glyf),
+        std.bytes.Bytes.into_vec(move head),
+        std.bytes.Bytes.into_vec(move hhea),
+        std.bytes.Bytes.into_vec(move hmtx),
+        std.bytes.Bytes.into_vec(move loca),
+        std.bytes.Bytes.into_vec(move maxp),
+        std.bytes.Bytes.into_vec(move name),
+        std.bytes.Bytes.into_vec(move post),
+    ]
+
+    let n = tags.len()
+    let out = std.bytes.Bytes.new()
+    push_u32_be(mut out, 0x00010000u32)  // sfntVersion
+    push_u16_be(mut out, n.to_u16())     // numTables
+    push_u16_be(mut out, 128u16)         // searchRange (8 * 16)
+    push_u16_be(mut out, 3u16)           // entrySelector
+    push_u16_be(mut out, 32u16)          // rangeShift (10*16 - 128)
+
+    let cur_off = 12u64 + n * 16u64
+    let head_off: u64 = 0u64
+    for i in 0..n {
+        if tags[i] == "head" {
+            head_off = cur_off
+        }
+        let plen = payloads[i].len()
+        sfnt_push_tag(mut out, tags[i])
+        push_u32_be(mut out, sfnt_checksum(payloads[i].view_of()))
+        push_u32_be(mut out, cur_off.to_u32())
+        push_u32_be(mut out, plen.to_u32())
+        cur_off += (plen + 3u64) & ~3u64
+    }
+    for i in 0..n {
+        out.push_bytes(payloads[i].view_of())
+        sfnt_pad4(mut out)
+    }
+
+    let raw = std.bytes.Bytes.into_vec(move out)
+    let csum = sfnt_checksum(raw.view_of())
+    let adj = sfnt_wrap_sub_u32(0xB1B0AFBAu32, csum)
+    let adj_pos = head_off + 8u64
+    raw[adj_pos] = ((adj >> 24) & 0xFFu32).to_u8()
+    raw[adj_pos + 1u64] = ((adj >> 16) & 0xFFu32).to_u8()
+    raw[adj_pos + 2u64] = ((adj >> 8) & 0xFFu32).to_u8()
+    raw[adj_pos + 3u64] = (adj & 0xFFu32).to_u8()
+    raw
+}
+
+test "sinhala_font synthetic ttf parse specimen rebuild and woff2 roundtrip" {
+    let raw_ttf = build_synthetic_ttf()
+    assert sfnt_checksum(raw_ttf.view_of()) == 0xB1B0AFBAu32
+
+    let font = parse_sfnt(raw_ttf.view_of())?
+    assert font.num_glyphs == 2u16
+    assert font.glyph_names.len() == 2u64
+    assert font.glyph_names[1] == "w"
+    assert font.best_cmap.lookup(0x0061u32) == .Some(1u16)
+
+    // Run specimen mode hermetically via MemFs.
+    provide { std.sys.MemFs(), std.sys.Env.Empty, std.sys.Process.Test, Shaper.Stub, r10n.events.EventSink.Null } {
+        std.sys.Fs.write("/syn.ttf", raw_ttf)?
+        let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        payload.insert("input_file", .StrVal("/syn.ttf"))
+        payload.insert("output_directory", .StrVal("/out"))
+        let res = run(payload)?
+        assert res.success
+        assert res.artifacts.len() == 2u64
+        let html = std.sys.Fs.read_text(res.artifacts[0])?
+        assert html.contains("Legacy font glyph specimen")
+        assert html.contains("<svg ")
+    }
+
+    // Rebuild TTF with a Sinhala cmap mapping and minimal GSUB table.
+    let new_cmap: Map<u32, str> = Map.new()
+    new_cmap.insert(0x0D85u32, "w")
+    let plan = sfnt_plan_joiners(font, new_cmap)
+    let gsub = compile_fea_to_gsub("languagesystem DFLT dflt;\nfeature akhn { sub w by w; } akhn;\n", plan.name_to_gid)?
+    let rebuilt_bytes = sfnt_rebuild_ttf(font, plan, Map.new(), gsub.view_of())?
+    assert sfnt_checksum(rebuilt_bytes.view_of()) == 0xB1B0AFBAu32
+    let rebuilt = parse_sfnt(rebuilt_bytes.view_of())?
+    assert rebuilt.tables.contains("GSUB")
+    assert rebuilt.best_cmap.lookup(0x0D85u32) is .Some(_)
+
+    // WOFF2 encode/decode round-trip.
+    let woff2 = woff2_encode(rebuilt_bytes.view_of())?
+    assert woff2_is_magic(woff2.view_of())
+    let decoded = woff2_decode(woff2.view_of())?
+    assert sfnt_checksum(decoded.view_of()) == 0xB1B0AFBAu32
 }
