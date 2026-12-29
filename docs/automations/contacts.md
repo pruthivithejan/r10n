@@ -1,26 +1,16 @@
----
-icon: lucide/book-user
----
+# Generate contacts
 
-# Contacts
-
-Generate VCF contact cards from a text file of phone numbers.
-
-## Overview
-
-The contacts automation reads one number per line, validates Sri Lankan mobile
-formats, removes duplicates, and writes a standard vCard 3.0 file.
+Create a VCF (vCard 3.0) contact list from a text file of phone numbers.
 
 ## Run
 
-The recommended setup is the standalone terminal app:
+Use the guided form:
 
 ```bash
 r10n contacts
 ```
 
-The guided form asks for an input file, a contact-name prefix, and an output
-path. To run noninteractively, supply all required values and `--yes`:
+Or pass explicit flags for noninteractive use:
 
 ```bash
 r10n contacts \
@@ -30,42 +20,38 @@ r10n contacts \
   --yes
 ```
 
-`uvx` can run a released version without a persistent binary installation:
-
-```bash
-uvx --from git+https://github.com/pruthivithejan/r10n.git r10n contacts
-```
+The default output file is `r10n-output/contacts.vcf`. Change the default
+output root with `r10n setup`.
 
 ## Parameters
 
 | Parameter | Short | Required | Default | Description |
 |-----------|-------|----------|---------|-------------|
 | `--input` | `-i` | Yes | — | Text file containing one phone number per line |
-| `--prefix` | `-p` | No | `Contact` | Prefix used in generated contact names |
-| `--output` | `-o` | No | `r10n-output/contacts.vcf` | VCF output file |
+| `--output` | `-o` | No | `r10n-output/contacts.vcf` | VCF file to create |
+| `--prefix` | `-p` | No | `Contact` | Contact name prefix |
 | `--yes` | `-y` | No | `false` | Skip interactive confirmation |
+| `--json` | — | No | `false` | Stream protocol v2 JSON Lines |
 
-The default output root can be changed with `r10n setup`. Input and explicitly
-specified output paths are used as given; r10n does not create project-local
-configuration folders.
+JSON input field names (`r10n run contacts`): `input_file`, `output_file`,
+`prefix`.
 
 ## Input format
 
-Put one number per line. Lines beginning with `#` and blank lines are ignored.
+Put one Sri Lankan phone number per line (comma-separated entries take the first
+valid number on that line). Non-digit characters and leading `0`s are stripped
+before normalizing to `+94XXXXXXXXX` (9 digits after `+94`).
 
 ```text
-# Customer phone numbers
 0771234567
 +94791234567
 94761234567
 ```
 
-Supported formats include `0771234567`, `+94771234567`, and `94771234567`.
-
 ## Output
 
-The output is a VCF file that can be imported into phone contacts, Gmail,
-Outlook, and other address books:
+Writes a standard vCard 3.0 file ready for import into phones, Gmail, Outlook,
+and other address books:
 
 ```vcf
 BEGIN:VCARD
@@ -75,19 +61,22 @@ TEL;TYPE=CELL:+94771234567
 END:VCARD
 ```
 
+The summary reports total lines processed, valid contacts written, duplicates
+removed, and invalid entries.
+
 ## Troubleshooting
 
-**Input file not found:** Check the path with `ls -l /path/to/numbers.txt` and
-select the file in the guided form or pass its path with `--input`.
+**Input file not found:** Verify the path or pass an absolute path with
+`--input`.
 
-**Invalid phone number:** Use a Sri Lankan mobile number in a supported format.
-The completion summary reports invalid entries and duplicates.
+**Invalid phone number:** Ensure entries normalize to `+94` followed by exactly
+9 digits (for example `0771234567`, `94771234567`, or `+94771234567`).
 
-**Output permission error:** Choose a writable destination, or set another
+**Output permission error:** Pick a writable path with `--output` or update the
 default output directory in `r10n setup`.
 
 ## See also
 
 - [Terminal configuration](../get-started/terminal-configuration.md)
-- [Email automation](email.md)
+- [Send personalized email](email.md)
 - [Get started](../get-started/index.md)

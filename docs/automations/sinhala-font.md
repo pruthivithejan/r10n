@@ -1,50 +1,44 @@
----
-icon: lucide/type
----
+# Convert legacy Sinhala fonts
 
-# Legacy Sinhala fonts
+Inspect legacy glyphs and build a Unicode TrueType font (`unicode.ttf`) and
+WOFF2 webfont (`unicode.woff2`). Glyph assignments and OpenType rules depend on
+the source font; work only with fonts whose license permits modification.
 
-Convert a legacy Sinhala TrueType font to a Unicode TrueType font and a WOFF2
-webfont. Glyph assignments and layout rules depend on the original font. Work
-with a font whose license permits modification and your intended use.
+## Prerequisites
 
-Open `r10n sinhala-font` or choose **Convert legacy Sinhala fonts** in the
-native picker. Select the font and any conversion files, review the inputs,
-and confirm. In a source checkout, use `uv run --locked r10n sinhala-font`.
-With an r10n release that includes this automation, you can also use
-`uvx r10n sinhala-font`.
+- **Specimen / inspection mode:** no external tools required.
+- **Conversion mode:** requires `hb-shape` (from HarfBuzz) in `R10N_TOOLS_DIR`,
+  `PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, or `/usr/bin` to verify
+  shaping on both the generated TrueType and WOFF2 fonts.
 
 ## 1. Inspect the legacy font
+
+Skip both `--mapping` and `--features` to generate a glyph specimen and empty
+mapping template:
 
 ```bash
 r10n sinhala-font --input /path/to/SINHA-Sathara.ttf --yes
 ```
 
-Open `specimen.html` in the `SINHA-Sathara-specimen` output folder. It shows
-every glyph outline, its glyph name, legacy character assignments, and advance
-width. Look for unencoded glyphs when identifying conjuncts and vowel forms.
-Copy or edit the accompanying `mapping.json` template.
+This creates `SINHA-Sathara-specimen/` under `--output` containing:
+
+- `specimen.html` — glyph outlines, glyph names, legacy assignments, and
+  advance widths.
+- `mapping.json` — starter template for your reviewed mapping and shaping
+  checks.
 
 ## 2. Record the mapping and shaping checks
 
-Use the exact glyph names from the specimen. `cmap` maps `U+XXXX` code points
-to source glyphs. It accepts the Sinhala block (`U+0D80–U+0DFF`), space
-(`U+0020`), ZWNJ and ZWJ (`U+200C–U+200D`), and dotted circle (`U+25CC`).
-Space and dotted circle are copied from the source Unicode cmap when available.
-If the joiners are omitted from the map, the converter creates empty,
-zero-width glyphs named `uni200C` and `uni200D`. If a name is already taken, the
-converter adds `.joiner` until it finds a free name.
+Use exact glyph names from `specimen.html`.
 
-`advance_widths` optionally changes horizontal advances in font units. Use it
-for metrics you have checked, including zero-width combining marks. `checks`
-requires at least one Unicode Sinhala sample and its expected glyph names in
-visual order. Include cases for pre-base vowels, split vowels, and all the
-conjunct or below-base rules you want to verify.
+- `cmap` maps `U+XXXX` code points to source glyph names. Space (`U+0020`) and
+  dotted circle (`U+25CC`) are seeded from the source font's best cmap when
+  present.
+- `advance_widths` optionally overrides horizontal advances in font units.
+- `checks` lists Unicode Sinhala samples and their expected visual-order glyph
+  names.
 
-This example assumes the glyph names shown below appear in your specimen.
-For `කො`, the example maps `U+0DDC` to the same right-side glyph as `U+0DCF` so
-the code point is covered by the webfont. The shaping check verifies that the
-shaper produces the pre-base component, consonant, and right-side component.
+Example `mapping.json`:
 
 ```json
 {
@@ -67,12 +61,9 @@ shaper produces the pre-base component, consonant, and right-side component.
 }
 ```
 
-## 3. Write the OpenType rules and convert
+## 3. Write OpenType rules and convert
 
-Save your OpenType feature source as `layout.fea`. Use GSUB for glyph
-substitutions and GPOS for positioning that needs adjustment. Include any
-GDEF, GSUB, and GPOS rules you want in the new font, because compilation
-rebuilds those tables. This example matches the mapping above.
+Save your OpenType feature source as `layout.fea`:
 
 ```fea
 languagesystem DFLT dflt;
@@ -87,6 +78,8 @@ feature blws {
 } blws;
 ```
 
+Run conversion with both `--mapping` and `--features`:
+
 ```bash
 r10n sinhala-font \
   --input /path/to/SINHA-Sathara.ttf \
@@ -96,44 +89,46 @@ r10n sinhala-font \
   --yes
 ```
 
-The automation saves `unicode.ttf`, `unicode.woff2`, `font.css`, and
-`shaping.json` under `SINHA-Sathara-unicode`. The WOFF2 subset includes the
-Unicode mapping and the glyphs reachable through the layout rules. Keep
-`font.css` beside `unicode.woff2` when serving the webfont. The CSS
-`unicode-range` lists the code points in the exported cmap.
+This creates `SINHA-Sathara-unicode/` under `--output` containing:
 
-HarfBuzz shapes every sample using the default Sinhala features in both files.
-The run fails before exporting the folder if a sequence contains a missing
-glyph, differs from your expectation, or has different positions or clusters
-between TTF and WOFF2. `shaping.json` records glyph names, clusters, advances,
-and offsets. Use a browser or design tool to review mark placement and any
-glyph combinations outside your checks.
+- `unicode.ttf` — rebuilt Unicode TrueType font
+- `unicode.woff2` — WOFF2 webfont
+- `font.css` — `@font-face` CSS with `unicode-range`
+- `shaping.json` — recorded HarfBuzz shaping results
+
+Both `unicode.ttf` and `unicode.woff2` are shaped with `hb-shape`. The run fails
+if any shaping check mismatches or if glyph positions or clusters differ
+between the TTF and WOFF2 outputs.
 
 ## Parameters
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--input`, `-i` | Required | Static TrueType font with `glyf` outlines |
-| `--mapping` | Omitted | UTF-8 JSON mapping and checks. Supply with `--features` to convert |
-| `--features` | Omitted | OpenType feature source (`.fea`). Supply with `--mapping` to convert |
-| `--output`, `-o` | `r10n-output/sinhala-font` | Parent directory for the generated folder. Respects the system output preference |
-| `--yes`, `-y` | `false` | Skip confirmation. Validation still runs |
-| `--json` | `false` | Stream JSON Lines with progress, results, and artifact paths |
+| Parameter | Short | Required | Default | Description |
+|-----------|-------|----------|---------|-------------|
+| `--input` | `-i` | Yes | — | Legacy static TrueType font (`.ttf`) |
+| `--mapping` | — | No | — | Reviewed JSON mapping and shaping checks (paired with `--features`) |
+| `--features` | — | No | — | OpenType feature source (`.fea`, paired with `--mapping`) |
+| `--output` | `-o` | No | `r10n-output/sinhala-font` | Parent directory for specimen or Unicode artifacts |
+| `--yes` | `-y` | No | `false` | Skip interactive confirmation |
+| `--json` | — | No | `false` | Stream protocol v2 JSON Lines |
 
-Choose **Skip this input** for both the mapping and feature files to inspect.
-No system profile or external font tools are required. The input font stays
-intact. If a run's output folder already exists, choose another `--output`
-directory.
+JSON input field names (`r10n run sinhala-font`): `input_file`,
+`mapping_file`, `features_file`, `output_directory`.
+
+`--mapping` and `--features` must either both be omitted (inspection mode) or
+both be provided (conversion mode). If the target folder already exists, choose
+another `--output` directory.
 
 ## Troubleshooting
 
-- **Unknown glyph**. Copy the names from `specimen.html`, including
-  punctuation and case. Some legacy fonts have autogenerated names.
-- **Shaping check failed**. Compare the reported glyphs with the expected
-  sequence. Check that the font has the components used to split your vowels
-  and that the feature file covers the joiner sequence in your text.
-- **Marks overlap**. Review the advances in `mapping.json` and add the
-  applicable GPOS anchors or positioning rules in the feature file.
+**`hb-shape not found on PATH`:** Install HarfBuzz (for example
+`brew install harfbuzz` or `apt install libharfbuzz-bin`) before running
+conversion mode.
+
+**Unknown glyph:** Copy glyph names verbatim from `specimen.html`, including
+case and punctuation.
+
+**Output already exists:** r10n refuses to overwrite an existing
+`<stem>-specimen` or `<stem>-unicode` folder; specify a new `--output` path.
 
 ## Related references
 

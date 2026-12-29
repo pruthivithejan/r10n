@@ -1,24 +1,25 @@
----
-icon: lucide/clapperboard
----
+# Create asset video
 
-# Asset Video
+Turn images and PDF pages into a short MP4.
 
-Turn exported images and PDF pages into a short MP4.
+## Prerequisites
 
-r10n uses your system `ffmpeg`. When it is missing, r10n installs it on demand
-with the available package manager (Homebrew, MacPorts, apt, dnf, zypper,
-pacman, apk, winget, Chocolatey, or Scoop).
+- `ffmpeg` — required to encode the H.264 MP4 output.
+- `pdftoppm` (from Poppler) — required when your input includes PDF files.
+
+r10n searches for both executables in `R10N_TOOLS_DIR`, `PATH`,
+`/opt/homebrew/bin`, `/usr/local/bin`, and `/usr/bin`. They are not bundled or
+installed automatically.
 
 ## Run
 
-Open the native form:
+Open the guided form:
 
 ```bash
 r10n video
 ```
 
-Or pass the folder and order directly:
+Or pass the folder and slide order directly:
 
 ```bash
 r10n video \
@@ -27,10 +28,11 @@ r10n video \
   --yes
 ```
 
-Quote `--order` when it contains semicolons so your shell does not split it.
-Every slide defaults to half a second, 30fps, and 1920x1080 landscape output.
+Quote `--order` when it contains semicolons so your shell does not split the
+command. Each slide defaults to `0.5` seconds at `30` fps and `1920x1080`
+(`16:9`).
 
-PDF pages stay in the order you list them:
+Keep PDF pages in a custom order:
 
 ```bash
 r10n video \
@@ -42,8 +44,8 @@ r10n video \
 
 ## Order syntax
 
-References can be numbers from the folder listing, relative filenames, or plain
-filenames when they are unique.
+References can be 1-based indices from the scanned asset list, relative paths,
+or unique filenames:
 
 | Reference | Meaning |
 |-----------|---------|
@@ -54,16 +56,8 @@ filenames when they are unique.
 | `brand.pdf:1,4,6-8` | Pages 1, 4, and 6 through 8 |
 | `brand.pdf:all` | Every page of that PDF |
 
-Separate references with semicolons. Commas also work when no PDF page ranges
-are involved:
-
-```bash
---order "1;2;3"
---order "1,2,3"
---order "cover.png;brand.pdf:1,3-5;logo.png"
-```
-
-Omit `--order` to include every image and every PDF page in filename order.
+Separate references with semicolons (or commas when no PDF page ranges are
+used). Omit `--order` to include every image and PDF page in filename order.
 
 ## Parameters
 
@@ -71,17 +65,22 @@ Omit `--order` to include every image and every PDF page in filename order.
 |-----------|-------|----------|---------|-------------|
 | `--input` | `-i` | Yes | — | Folder containing images and PDFs |
 | `--output` | `-o` | No | `r10n-output/video/asset-video.mp4` | MP4 file to create |
-| `--order` | — | No | All assets | Slide order and PDF pages |
-| `--duration` | `-d` | No | `0.5` | Seconds each slide is visible |
-| `--fps` | — | No | `30` | Frames per second, 1–60 |
-| `--aspect` | — | No | `16:9` | `9:16`, `1:1`, `4:5`, or `16:9` |
-| `--size` | — | No | — | Custom `WIDTHxHEIGHT`; overrides aspect |
-| `--fit` | — | No | `contain` | `contain` or `cover` |
-| `--background` | `-b` | No | `#ffffff` | Background color for contain mode |
-| `--fade` | — | No | `0.0` | Crossfade seconds between slides |
-| `--crf` | — | No | `18` | H.264 quality; lower is better |
-| `--recursive` | `-r` | No | `false` | Include files in subfolders |
-| `--yes` | `-y` | No | `false` | Skip the final confirmation |
+| `--order` | — | No | All assets | Optional slide order and PDF page selection |
+| `--duration` | `-d` | No | `0.5` | Seconds each slide is visible (`> 0`, `<= 60`) |
+| `--fps` | — | No | `30` | Video frame rate (`1`–`60`) |
+| `--aspect` | — | No | `16:9` | Output aspect ratio: `9:16`, `1:1`, `4:5`, or `16:9` |
+| `--size` | — | No | — | Optional `WIDTHxHEIGHT` override (e.g. `1920x1080`) |
+| `--fit` | — | No | `contain` | `contain` (fit full asset) or `cover` (crop to fill) |
+| `--background` | `-b` | No | `#ffffff` | Background color for `contain` mode |
+| `--fade` | — | No | `0.0` | Crossfade duration in seconds (`0`–`5`) |
+| `--crf` | — | No | `18` | H.264 quality (`0`–`51`; lower is better) |
+| `--recursive` | `-r` | No | `false` | Include images and PDFs in subfolders |
+| `--yes` | `-y` | No | `false` | Skip interactive confirmation |
+| `--json` | — | No | `false` | Stream protocol v2 JSON Lines |
+
+JSON input field names (`r10n run video`): `input_directory`, `output_file`,
+`order`, `duration`, `fps`, `aspect`, `size`, `fit`, `background`, `fade`,
+`crf`, `recursive`.
 
 ## Examples
 
@@ -91,7 +90,7 @@ Portrait reel:
 r10n video --input ./export --aspect 9:16 --yes
 ```
 
-Square feed video that fills the frame:
+Square feed video cropped to fill:
 
 ```bash
 r10n video \
@@ -103,62 +102,42 @@ r10n video \
   --yes
 ```
 
-Custom size:
-
-```bash
-r10n video --input ./assets --size 1920x1080 --order "1;2;3" --yes
-```
-
 Include subfolders:
 
 ```bash
 r10n video --input ./campaign --recursive --yes
 ```
 
-## Input
+## Input and output
 
-Supported images: PNG, JPG/JPEG, WebP, GIF (first frame), BMP, and TIFF.
-PDFs are rendered page by page. Hidden files and folders are ignored.
+- **Supported images:** PNG, JPG/JPEG, WebP, GIF, BMP, TIFF/TIF.
+- **PDFs:** rasterized per selected page via `pdftoppm`.
+- **Hidden files:** entries beginning with `.` are skipped.
+- **Output format:** MP4 (H.264, `yuv420p`), even pixel dimensions.
 
-Files are read from the input folder root unless `--recursive` is set.
-
-## Output
-
-- Format: MP4, H.264, `yuv420p`, `faststart`
-- Default: 1920x1080 at 30fps, 0.5 seconds per slide
-- Default path: `r10n-output/video/asset-video.mp4`
-- Artifacts: the completed MP4 path is reported to the native UI and JSON stream
-
-Preset sizes:
+Aspect presets:
 
 | `--aspect` | Resolution |
 |------------|------------|
-| `16:9` | 1920x1080 |
-| `9:16` | 1080x1920 |
-| `1:1` | 1080x1080 |
-| `4:5` | 1080x1350 |
-
-With `contain`, the whole image or PDF page stays visible over the background
-color. With `cover`, the asset is scaled and center-cropped to fill the frame.
+| `16:9` | `1920x1080` |
+| `9:16` | `1080x1920` |
+| `1:1` | `1080x1080` |
+| `4:5` | `1080x1350` |
 
 ## Troubleshooting
 
-**`ffmpeg is required but could not be installed automatically`:** r10n first
-looks for ffmpeg on your system and then tries your package manager. If that
-fails, run the install command printed in the error once and rerun the
-automation.
+**`ffmpeg not found in PATH or standard tool directories`:** Install `ffmpeg`
+with your OS package manager (for example `brew install ffmpeg` or
+`apt install ffmpeg`) and rerun.
 
-**`Video width and height must be even`:** H.264 `yuv420p` requires even
-dimensions. Use `1080x1350`, not `1081x1351`.
+**`pdftoppm not found; install poppler to render PDF slides`:** Install Poppler
+(`brew install poppler` or `apt install poppler-utils`) when rendering PDFs.
 
-**PDF pages are cropped:** `--fit cover` intentionally crops. Use the default
-`--fit contain` to keep every page edge visible.
-
-**A PDF is not listed:** Check the folder path, or add `--recursive` when the
-file is in a nested folder.
+**PDF pages are cropped:** `--fit cover` crops to fill the frame. Use
+`--fit contain` (the default) to keep every page visible.
 
 ## See also
 
-- [Images](images.md)
-- [Fill PDFs](fill-pdfs.md)
-- [Markdown to PDF](markdown-to-pdf.md)
+- [Optimize images](images.md)
+- [Fill PDF templates](fill-pdfs.md)
+- [Terminal configuration](../get-started/terminal-configuration.md)
