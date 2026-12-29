@@ -1,0 +1,689 @@
+namespace r10n.automations.sinhala_font
+
+struct FeaLangSys {
+    script: str,
+    lang: str,
+}
+
+struct FeaSingleRule {
+    src: u16,
+    dst: u16,
+}
+
+struct FeaLigRule {
+    components: Vec<u16>,
+    target: u16,
+}
+
+struct FeaChainRule {
+    backtrack: Vec<Vec<u16>>,
+    input: Vec<Vec<u16>>,
+    lookahead: Vec<Vec<u16>>,
+    marked_index: u16,
+    target: u16,
+}
+
+struct FeaFeatureBlock {
+    tag: str,
+    singles: Vec<FeaSingleRule>,
+    ligatures: Vec<FeaLigRule>,
+    chains: Vec<FeaChainRule>,
+}
+
+struct FeaLookup {
+    lookup_type: u16,
+    subtables: Vec<Vec<u8>>,
+}
+
+priv fn fea_strip_comments(src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let lines = src.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let hash_pos = line.len()
+        for k in 0..line.len() {
+            if line.byte(k) == 35u8 {
+                hash_pos = k
+                break
+            }
+        }
+        if hash_pos > 0u64 {
+            out.push_str(line[0..hash_pos].clone())
+        }
+        out.push_byte(10u8)
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn fea_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn fea_is_punct(b: u8) -> bool {
+    b == 59u8 || b == 123u8 || b == 125u8 || b == 91u8 || b == 93u8 || b == 61u8
+}
+
+/// Tokenizes `.fea` source after comment stripping into punctuation and word tokens.
+priv fn fea_tokenize(src: str) -> Vec<str> {
+    let clean = fea_strip_comments(src)
+    let tokens: Vec<str> = []
+    let n = clean.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = clean.byte(i)
+        if fea_is_space(b) {
+            i += 1u64
+            continue
+        }
+        if fea_is_punct(b) {
+            tokens.push(clean[i..(i + 1u64)].clone())
+            i += 1u64
+            continue
+        }
+        let start = i
+        while i < n && !fea_is_space(clean.byte(i)) && !fea_is_punct(clean.byte(i)) {
+            i += 1u64
+        }
+        tokens.push(clean[start..i].clone())
+    }
+    tokens
+}
+
+priv fn fea_resolve_glyph(name_to_gid: Map<str, u16>, name: str) -> u16 fails { FontError } {
+    match name_to_gid.lookup(name) {
+        .Some(gid) => gid,
+        .None => fail FontError { message: "Could not compile OpenType features: unknown glyph '${name}'" },
+    }
+}
+
+priv fn fea_resolve_atom(
+    tokens: [str],
+    pos: u64,
+    classes: Map<str, Vec<u16>>,
+    name_to_gid: Map<str, u16>,
+) -> (Vec<u16>, bool, u64) fails { FontError } {
+    if pos >= tokens.len() {
+        fail FontError { message: "Could not compile OpenType features: unexpected end of rule" }
+    }
+    let tok = tokens[pos]
+    if tok == "[" {
+        let gids: Vec<u16> = []
+        let cur = pos + 1u64
+        while cur < tokens.len() && tokens[cur] != "]" {
+            let item = tokens[cur]
+            if item.starts_with("@") {
+                let .Some(cls) = classes.get_view(item) else {
+                    fail FontError { message: "Could not compile OpenType features: unknown glyph class '${item}'" }
+                }
+                for g in cls {
+                    gids.push(g)
+                }
+            } else {
+                gids.push(fea_resolve_glyph(name_to_gid, item)?)
+            }
+            cur += 1u64
+        }
+        if cur >= tokens.len() || tokens[cur] != "]" {
+            fail FontError { message: "Could not compile OpenType features: unclosed '[' in glyph class" }
+        }
+        let marked = false
+        let next_pos = cur + 1u64
+        if next_pos < tokens.len() && tokens[next_pos] == "'" {
+            marked = true
+            next_pos += 1u64
+        }
+        return (gids, marked, next_pos)
+    }
+    let marked = false
+    let raw = tok.clone()
+    if raw.ends_with("'") {
+        marked = true
+        raw = raw[0..(raw.len() - 1u64)].clone()
+    }
+    let gids = if raw.starts_with("@") {
+        let .Some(cls) = classes.get_view(raw) else {
+            fail FontError { message: "Could not compile OpenType features: unknown glyph class '${raw}'" }
+        }
+        cls.to_owned()
+    } else {
+        let single: Vec<u16> = [fea_resolve_glyph(name_to_gid, raw)?]
+        single
+    }
+    (gids, marked, pos + 1u64)
+}
+
+priv fn fea_sort_dedup_u16(input: [u16]) -> Vec<u16> {
+    let vals: Vec<u16> = Vec.with_capacity(input.len())
+    for i in 0..input.len() {
+        vals.push(input[i])
+    }
+    vals.sort()
+    let out: Vec<u16> = []
+    for i in 0..vals.len() {
+        if i == 0u64 || vals[i] != vals[i - 1u64] {
+            out.push(vals[i])
+        }
+    }
+    out
+}
+
+priv fn fea_build_coverage_fmt1(glyphs: [u16]) -> Vec<u8> {
+    let sorted = fea_sort_dedup_u16(glyphs)
+    let buf = std.bytes.Bytes.with_capacity(4u64 + sorted.len() * 2u64)
+    buf.push_u16_be(1u16)
+    buf.push_u16_be(sorted.len().to_u16())
+    for g in sorted {
+        buf.push_u16_be(g)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn fea_build_single_subst(rules: [FeaSingleRule]) -> Vec<u8> fails { FontError } {
+    // Deduplicate by src glyph, last write wins, sort ascending by src.
+    let map: Map<u16, u16> = Map.new()
+    for i in 0..rules.len() {
+        map.insert(rules[i].src, rules[i].dst)
+    }
+    let srcs: Vec<u16> = []
+    let keys = map.keys_view()
+    for i in 0..keys.len() {
+        srcs.push(keys[i])
+    }
+    srcs.sort()
+    if srcs.is_empty() {
+        fail FontError { message: "empty SingleSubst lookup" }
+    }
+    let cov = fea_build_coverage_fmt1(srcs.view_of())
+    let hdr_len = 6u64 + srcs.len() * 2u64
+    let buf = std.bytes.Bytes.with_capacity(hdr_len + cov.len())
+    buf.push_u16_be(2u16)
+    buf.push_u16_be(hdr_len.to_u16())
+    buf.push_u16_be(srcs.len().to_u16())
+    for s in srcs {
+        buf.push_u16_be(map.lookup(s) ?? 0u16)
+    }
+    buf.push_bytes(cov.view_of())
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn fea_build_ligature_subst(rules: [FeaLigRule]) -> Vec<u8> fails { FontError } {
+    let by_first: Map<u16, Vec<FeaLigRule>> = Map.new()
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if r.components.len() < 2u64 {
+            fail FontError { message: "ligature rule must have at least 2 input glyphs" }
+        }
+        let first = r.components[0]
+        if by_first.get_view(first) is .Some(existing) {
+            let copy = existing.to_owned()
+            copy.push(r.clone())
+            by_first.insert(first, copy)
+        } else {
+            by_first.insert(first, [r.clone()])
+        }
+    }
+    let first_gids: Vec<u16> = []
+    let keys = by_first.keys_view()
+    for i in 0..keys.len() {
+        first_gids.push(keys[i])
+    }
+    first_gids.sort()
+    if first_gids.is_empty() {
+        fail FontError { message: "empty LigatureSubst lookup" }
+    }
+
+    let cov = fea_build_coverage_fmt1(first_gids.view_of())
+    let lig_sets: Vec<Vec<u8>> = []
+    for fg in first_gids {
+        let .Some(raw_list) = by_first.get_view(fg) else {
+            fail FontError { message: "internal error building LigatureSet" }
+        }
+        // Sort longest component sequence first, preserving original order on ties (stable insertion sort).
+        let sorted: Vec<FeaLigRule> = []
+        for idx in 0..raw_list.len() {
+            let item = raw_list[idx].clone()
+            let pos = sorted.len()
+            while pos > 0u64 && sorted[pos - 1u64].components.len() < item.components.len() {
+                pos -= 1u64
+            }
+            sorted.push(item)
+            let k = sorted.len() - 1u64
+            while k > pos {
+                let prev = sorted[k - 1u64].clone()
+                let cur = sorted[k].clone()
+                sorted[k - 1u64] = cur
+                sorted[k] = prev
+                k -= 1u64
+            }
+        }
+        let lig_tables: Vec<Vec<u8>> = []
+        for lr in sorted {
+            let lb = std.bytes.Bytes.with_capacity(4u64 + (lr.components.len() - 1u64) * 2u64)
+            lb.push_u16_be(lr.target)
+            lb.push_u16_be(lr.components.len().to_u16())
+            for ci in 1..lr.components.len() {
+                lb.push_u16_be(lr.components[ci])
+            }
+            lig_tables.push(std.bytes.Bytes.into_vec(move lb))
+        }
+        let set_hdr = 2u64 + lig_tables.len() * 2u64
+        let sb = std.bytes.Bytes.new()
+        sb.push_u16_be(lig_tables.len().to_u16())
+        let off = set_hdr
+        for lt in lig_tables {
+            sb.push_u16_be(off.to_u16())
+            off += lt.len()
+        }
+        for lt in lig_tables {
+            sb.push_bytes(lt.view_of())
+        }
+        lig_sets.push(std.bytes.Bytes.into_vec(move sb))
+    }
+
+    let hdr_len = 6u64 + first_gids.len() * 2u64
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(1u16)
+    let cov_off = hdr_len
+    let set_off = cov_off + cov.len()
+    out.push_u16_be(cov_off.to_u16())
+    out.push_u16_be(lig_sets.len().to_u16())
+    for ls in lig_sets {
+        out.push_u16_be(set_off.to_u16())
+        set_off += ls.len()
+    }
+    out.push_bytes(cov.view_of())
+    for ls in lig_sets {
+        out.push_bytes(ls.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fea_build_chain_subtable(rule: FeaChainRule, nested_lookup_idx: u16) -> Vec<u8> {
+    let bt_count = rule.backtrack.len()
+    let in_count = rule.input.len()
+    let la_count = rule.lookahead.len()
+
+    let covs: Vec<Vec<u8>> = []
+    // Per OpenType spec, backtrack coverage tables are ordered in reverse (closest preceding glyph first).
+    let bi = bt_count
+    while bi > 0u64 {
+        bi -= 1u64
+        covs.push(fea_build_coverage_fmt1(rule.backtrack[bi].view_of()))
+    }
+    for i in 0..in_count {
+        covs.push(fea_build_coverage_fmt1(rule.input[i].view_of()))
+    }
+    for i in 0..la_count {
+        covs.push(fea_build_coverage_fmt1(rule.lookahead[i].view_of()))
+    }
+
+    let hdr_len = 2u64 + (2u64 + bt_count * 2u64) + (2u64 + in_count * 2u64) + (2u64 + la_count * 2u64) + 2u64 + 4u64
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(3u16)
+    let cur_off = hdr_len
+    let cov_idx: u64 = 0u64
+
+    out.push_u16_be(bt_count.to_u16())
+    for _k in 0..bt_count {
+        out.push_u16_be(cur_off.to_u16())
+        cur_off += covs[cov_idx].len()
+        cov_idx += 1u64
+    }
+    out.push_u16_be(in_count.to_u16())
+    for _k in 0..in_count {
+        out.push_u16_be(cur_off.to_u16())
+        cur_off += covs[cov_idx].len()
+        cov_idx += 1u64
+    }
+    out.push_u16_be(la_count.to_u16())
+    for _k in 0..la_count {
+        out.push_u16_be(cur_off.to_u16())
+        cur_off += covs[cov_idx].len()
+        cov_idx += 1u64
+    }
+    // SubstCount = 1, SubstLookupRecord(sequenceIndex, lookupListIndex)
+    out.push_u16_be(1u16)
+    out.push_u16_be(rule.marked_index)
+    out.push_u16_be(nested_lookup_idx)
+
+    for c in covs {
+        out.push_bytes(c.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fea_find_or_add_feature(mut features: Vec<FeaFeatureBlock>, tag: str) -> u64 {
+    for i in 0..features.len() {
+        if features[i].tag == tag {
+            return i
+        }
+    }
+    let idx = features.len()
+    features.push(FeaFeatureBlock {
+        tag: tag.clone(),
+        singles: [],
+        ligatures: [],
+        chains: [],
+    })
+    idx
+}
+
+priv fn fea_build_script_list(lang_systems: [FeaLangSys], all_feat_count: u64) -> Vec<u8> {
+    let entries: Vec<FeaLangSys> = []
+    if lang_systems.len() == 0u64 {
+        entries.push(FeaLangSys { script: "DFLT", lang: "dflt" })
+    } else {
+        for i in 0..lang_systems.len() {
+            entries.push(lang_systems[i].clone())
+        }
+    }
+    let scripts_map: Map<str, Vec<str>> = Map.new()
+    for e in entries {
+        if scripts_map.get_view(e.script) is .Some(langs) {
+            if !langs.contains(e.lang) {
+                let copy = langs.to_owned()
+                copy.push(e.lang.clone())
+                scripts_map.insert(e.script.clone(), copy)
+            }
+        } else {
+            scripts_map.insert(e.script.clone(), [e.lang.clone()])
+        }
+    }
+    let script_tags: Vec<str> = []
+    let skeys = scripts_map.keys_view()
+    for i in 0..skeys.len() {
+        script_tags.push(skeys[i].clone())
+    }
+    script_tags.sort()
+
+    // LangSys table shared by every script/lang referencing all features.
+    let lang_sys_buf = std.bytes.Bytes.with_capacity(6u64 + all_feat_count * 2u64)
+    lang_sys_buf.push_u16_be(0u16)
+    lang_sys_buf.push_u16_be(0xFFFFu16)
+    lang_sys_buf.push_u16_be(all_feat_count.to_u16())
+    for fi in 0..all_feat_count {
+        lang_sys_buf.push_u16_be(fi.to_u16())
+    }
+    let lang_sys = std.bytes.Bytes.into_vec(move lang_sys_buf)
+
+    let script_tables: Vec<Vec<u8>> = []
+    for st in script_tags {
+        let .Some(langs) = scripts_map.get_view(st) else { continue }
+        let non_dflt: Vec<str> = []
+        for lg in langs {
+            if lg != "dflt" {
+                non_dflt.push(lg.clone())
+            }
+        }
+        non_dflt.sort()
+        let sb = std.bytes.Bytes.new()
+        let hdr_len = 4u64 + non_dflt.len() * 6u64
+        sb.push_u16_be(hdr_len.to_u16())
+        sb.push_u16_be(non_dflt.len().to_u16())
+        for nd in non_dflt {
+            sfnt_push_tag(mut sb, nd)
+            sb.push_u16_be(hdr_len.to_u16())
+        }
+        sb.push_bytes(lang_sys.view_of())
+        script_tables.push(std.bytes.Bytes.into_vec(move sb))
+    }
+
+    let out = std.bytes.Bytes.new()
+    let sl_hdr = 2u64 + script_tags.len() * 6u64
+    out.push_u16_be(script_tags.len().to_u16())
+    let off = sl_hdr
+    for i in 0..script_tags.len() {
+        sfnt_push_tag(mut out, script_tags[i])
+        out.push_u16_be(off.to_u16())
+        off += script_tables[i].len()
+    }
+    for tbl in script_tables {
+        out.push_bytes(tbl.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fea_build_feature_list(sorted_tags: [str], feat_lookup_indices: Map<str, Vec<u16>>) -> Vec<u8> {
+    let feat_tables: Vec<Vec<u8>> = []
+    for i in 0..sorted_tags.len() {
+        let tag = sorted_tags[i]
+        let indices = feat_lookup_indices.get_view(tag)
+        let fb = std.bytes.Bytes.new()
+        fb.push_u16_be(0u16)
+        match indices {
+            .Some(list) => {
+                fb.push_u16_be(list.len().to_u16())
+                for li in list {
+                    fb.push_u16_be(li)
+                }
+            },
+            .None => fb.push_u16_be(0u16),
+        }
+        feat_tables.push(std.bytes.Bytes.into_vec(move fb))
+    }
+    let out = std.bytes.Bytes.new()
+    let hdr = 2u64 + sorted_tags.len() * 6u64
+    out.push_u16_be(sorted_tags.len().to_u16())
+    let off = hdr
+    for i in 0..sorted_tags.len() {
+        sfnt_push_tag(mut out, sorted_tags[i])
+        out.push_u16_be(off.to_u16())
+        off += feat_tables[i].len()
+    }
+    for tbl in feat_tables {
+        out.push_bytes(tbl.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fea_build_lookup_list(lookups: [FeaLookup]) -> Vec<u8> {
+    let lookup_tables: Vec<Vec<u8>> = []
+    for i in 0..lookups.len() {
+        let lk = lookups[i]
+        let lb = std.bytes.Bytes.new()
+        let hdr = 6u64 + lk.subtables.len() * 2u64
+        lb.push_u16_be(lk.lookup_type)
+        lb.push_u16_be(0u16)
+        lb.push_u16_be(lk.subtables.len().to_u16())
+        let off = hdr
+        for st in lk.subtables {
+            lb.push_u16_be(off.to_u16())
+            off += st.len()
+        }
+        for st in lk.subtables {
+            lb.push_bytes(st.view_of())
+        }
+        lookup_tables.push(std.bytes.Bytes.into_vec(move lb))
+    }
+    let out = std.bytes.Bytes.new()
+    let hdr = 2u64 + lookups.len() * 2u64
+    out.push_u16_be(lookups.len().to_u16())
+    let off = hdr
+    for lt in lookup_tables {
+        out.push_u16_be(off.to_u16())
+        off += lt.len()
+    }
+    for lt in lookup_tables {
+        out.push_bytes(lt.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compiles OpenType `.fea` source into a binary `GSUB` v1.0 table.
+/// Supports `languagesystem`, `@class = [...]`, `feature <tag> { ... } <tag>;`,
+/// Type 1 single, Type 4 ligature (longest-first per first glyph), and Type 6 chaining contextual single.
+pub fn compile_fea_to_gsub(fea_source: str, name_to_gid: Map<str, u16>) -> Vec<u8> fails { FontError } {
+    let tokens = fea_tokenize(fea_source)
+    let lang_systems: Vec<FeaLangSys> = []
+    let classes: Map<str, Vec<u16>> = Map.new()
+    let features: Vec<FeaFeatureBlock> = []
+
+    let pos: u64 = 0u64
+    while pos < tokens.len() {
+        let tok = tokens[pos]
+        if tok == "languagesystem" {
+            if pos + 3u64 >= tokens.len() || tokens[pos + 3u64] != ";" {
+                fail FontError { message: "Could not compile OpenType features: malformed languagesystem statement" }
+            }
+            lang_systems.push(FeaLangSys {
+                script: tokens[pos + 1u64].clone(),
+                lang: tokens[pos + 2u64].clone(),
+            })
+            pos += 4u64
+        } else if tok.starts_with("@") {
+            if pos + 2u64 >= tokens.len() || tokens[pos + 1u64] != "=" {
+                fail FontError { message: "Could not compile OpenType features: malformed class definition '${tok}'" }
+            }
+            let (gids, _marked, next_pos) = fea_resolve_atom(tokens.view_of(), pos + 2u64, classes, name_to_gid)?
+            if next_pos >= tokens.len() || tokens[next_pos] != ";" {
+                fail FontError { message: "Could not compile OpenType features: expected ';' after class '${tok}'" }
+            }
+            classes.insert(tok.clone(), gids)
+            pos = next_pos + 1u64
+        } else if tok == "feature" {
+            if pos + 2u64 >= tokens.len() || tokens[pos + 2u64] != "{" {
+                fail FontError { message: "Could not compile OpenType features: malformed feature block header" }
+            }
+            let ftag = tokens[pos + 1u64].clone()
+            let fidx = fea_find_or_add_feature(mut features, ftag)
+            pos += 3u64
+            while pos < tokens.len() && tokens[pos] != "}" {
+                let stmt = tokens[pos]
+                if stmt != "sub" && stmt != "substitute" {
+                    fail FontError { message: "Could not compile OpenType features: unsupported statement '${stmt}' in feature '${ftag}'" }
+                }
+                pos += 1u64
+                let seq: Vec<Vec<u16>> = []
+                let marked_pos: i64 = -1i64
+                while pos < tokens.len() && tokens[pos] != "by" {
+                    let (atom, is_marked, next_pos) = fea_resolve_atom(tokens.view_of(), pos, classes, name_to_gid)?
+                    if is_marked {
+                        if marked_pos >= 0i64 {
+                            fail FontError { message: "Could not compile OpenType features: multiple marked glyphs in rule in '${ftag}'" }
+                        }
+                        marked_pos = seq.len().to_i64()
+                    }
+                    seq.push(atom)
+                    pos = next_pos
+                }
+                if pos >= tokens.len() || tokens[pos] != "by" {
+                    fail FontError { message: "Could not compile OpenType features: missing 'by' in rule in '${ftag}'" }
+                }
+                pos += 1u64
+                let (targets, _tm, after_tgt) = fea_resolve_atom(tokens.view_of(), pos, classes, name_to_gid)?
+                if after_tgt >= tokens.len() || tokens[after_tgt] != ";" {
+                    fail FontError { message: "Could not compile OpenType features: expected ';' after rule in '${ftag}'" }
+                }
+                pos = after_tgt + 1u64
+                if targets.len() != 1u64 {
+                    fail FontError { message: "Could not compile OpenType features: expected single target glyph in '${ftag}'" }
+                }
+                let target_gid = targets[0]
+                if seq.is_empty() {
+                    fail FontError { message: "Could not compile OpenType features: empty substitution sequence in '${ftag}'" }
+                }
+                let blk = features[fidx].clone()
+                if marked_pos >= 0i64 {
+                    let mp = marked_pos.to_u64()
+                    let bt: Vec<Vec<u16>> = []
+                    for i in 0..mp {
+                        bt.push(seq[i].clone())
+                    }
+                    let inp: Vec<Vec<u16>> = [seq[mp].clone()]
+                    let la: Vec<Vec<u16>> = []
+                    for i in (mp + 1u64)..seq.len() {
+                        la.push(seq[i].clone())
+                    }
+                    blk.chains.push(FeaChainRule {
+                        backtrack: bt,
+                        input: inp,
+                        lookahead: la,
+                        marked_index: 0u16,
+                        target: target_gid,
+                    })
+                } else if seq.len() == 1u64 {
+                    for g in seq[0] {
+                        blk.singles.push(FeaSingleRule { src: g, dst: target_gid })
+                    }
+                } else {
+                    let comps: Vec<u16> = []
+                    for atom in seq {
+                        if atom.len() != 1u64 {
+                            fail FontError { message: "Could not compile OpenType features: class in ligature sequence is unsupported in '${ftag}'" }
+                        }
+                        comps.push(atom[0])
+                    }
+                    blk.ligatures.push(FeaLigRule { components: comps, target: target_gid })
+                }
+                features[fidx] = blk
+            }
+            if pos + 2u64 >= tokens.len() || tokens[pos] != "}" || tokens[pos + 1u64] != ftag || tokens[pos + 2u64] != ";" {
+                fail FontError { message: "Could not compile OpenType features: expected '} ${ftag};'" }
+            }
+            pos += 3u64
+        } else {
+            fail FontError { message: "Could not compile OpenType features: unexpected token '${tok}'" }
+        }
+    }
+
+    if features.is_empty() {
+        return []
+    }
+
+    // Build lookups and feature -> lookup index mappings.
+    let lookups: Vec<FeaLookup> = []
+    let feat_tags: Vec<str> = []
+    let feat_lookup_map: Map<str, Vec<u16>> = Map.new()
+    for blk in features {
+        let lk_indices: Vec<u16> = []
+        if blk.singles.len() > 0u64 {
+            let sub = fea_build_single_subst(blk.singles.view_of())?
+            let idx = lookups.len().to_u16()
+            lookups.push(FeaLookup { lookup_type: 1u16, subtables: [sub] })
+            lk_indices.push(idx)
+        }
+        if blk.ligatures.len() > 0u64 {
+            let sub = fea_build_ligature_subst(blk.ligatures.view_of())?
+            let idx = lookups.len().to_u16()
+            lookups.push(FeaLookup { lookup_type: 4u16, subtables: [sub] })
+            lk_indices.push(idx)
+        }
+        if blk.chains.len() > 0u64 {
+            let chain_subs: Vec<Vec<u8>> = []
+            for cr in blk.chains {
+                let single_rules: Vec<FeaSingleRule> = []
+                for ig in cr.input[cr.marked_index.to_u64()] {
+                    single_rules.push(FeaSingleRule { src: ig, dst: cr.target })
+                }
+                let nested_sub = fea_build_single_subst(single_rules.view_of())?
+                let nested_idx = lookups.len().to_u16()
+                lookups.push(FeaLookup { lookup_type: 1u16, subtables: [nested_sub] })
+                chain_subs.push(fea_build_chain_subtable(cr, nested_idx))
+            }
+            let chain_idx = lookups.len().to_u16()
+            lookups.push(FeaLookup { lookup_type: 6u16, subtables: chain_subs })
+            lk_indices.push(chain_idx)
+        }
+        feat_tags.push(blk.tag.clone())
+        feat_lookup_map.insert(blk.tag.clone(), lk_indices)
+    }
+
+    feat_tags.sort()
+    let script_list = fea_build_script_list(lang_systems.view_of(), feat_tags.len())
+    let feature_list = fea_build_feature_list(feat_tags.view_of(), feat_lookup_map)
+    let lookup_list = fea_build_lookup_list(lookups.view_of())
+
+    let sl_off: u64 = 10u64
+    let fl_off = sl_off + script_list.len()
+    let ll_off = fl_off + feature_list.len()
+    let out = std.bytes.Bytes.with_capacity(ll_off + lookup_list.len())
+    out.push_u16_be(1u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(sl_off.to_u16())
+    out.push_u16_be(fl_off.to_u16())
+    out.push_u16_be(ll_off.to_u16())
+    out.push_bytes(script_list.view_of())
+    out.push_bytes(feature_list.view_of())
+    out.push_bytes(lookup_list.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

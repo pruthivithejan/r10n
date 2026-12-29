@@ -1,0 +1,1554 @@
+namespace r10n.automations.sinhala_font
+
+/// Error raised while reading, modifying, compiling, or validating fonts.
+@derive(std.Eq)
+pub struct FontError {
+    pub message: str,
+}
+
+impl std.Show for FontError {
+    fn show(e: FontError, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+/// One parsed `cmap` subtable (excluding Format 14 variation sequences).
+pub struct CmapSubtable {
+    pub platform_id: u16,
+    pub encoding_id: u16,
+    pub format: u16,
+    pub mapping: Map<u32, u16>,
+}
+
+/// A 2D glyph contour point in font units.
+pub struct Point2 {
+    pub x: f64,
+    pub y: f64,
+    pub on_curve: bool,
+}
+
+/// Bounding box in font units.
+pub struct GlyphBBox {
+    pub x_min: f64,
+    pub y_min: f64,
+    pub x_max: f64,
+    pub y_max: f64,
+}
+
+/// Extracted glyph outline formatted for SVG rendering.
+pub struct GlyphOutline {
+    pub bbox: GlyphBBox,
+    pub svg_path: str,
+    pub has_outline: bool,
+}
+
+/// Parsed static TrueType (SFNT/TTF) font.
+pub struct ParsedFont {
+    pub tables: Map<str, Vec<u8>>,
+    pub table_order: Vec<str>,
+    pub num_glyphs: u16,
+    pub index_to_loc_format: i16,
+    pub num_hmetrics: u16,
+    pub units_per_em: u16,
+    pub glyph_names: Vec<str>,
+    pub advance_widths: Vec<u16>,
+    pub lsbs: Vec<i16>,
+    pub cmap_subtables: Vec<CmapSubtable>,
+    pub best_cmap: Map<u32, u16>,
+    pub loca_offsets: Vec<u64>,
+    pub family_name: str,
+}
+
+/// Result of planning joiner glyphs (`uni200C`, `uni200D`) before GSUB compilation.
+pub struct JoinerPlan {
+    pub glyph_names: Vec<str>,
+    pub name_to_gid: Map<str, u16>,
+    pub cmap: Map<u32, str>,
+    pub added_joiners: u64,
+}
+
+/// Reads a big-endian unsigned 16-bit integer.
+pub fn sfnt_u16_be(data: [u8], off: u64) -> u16 fails { FontError } {
+    if off + 2u64 > data.len() {
+        fail FontError { message: "unexpected end of font data reading u16 at offset ${off}" }
+    }
+    let b0 = data[off].to_u16()
+    let b1 = data[off + 1u64].to_u16()
+    (b0 << 8) | b1
+}
+
+/// Reads a big-endian signed 16-bit integer.
+pub fn sfnt_i16_be(data: [u8], off: u64) -> i16 fails { FontError } {
+    let u = sfnt_u16_be(data, off)?
+    let n = u.to_i64()
+    if n >= 32768i64 {
+        (n - 65536i64).to_i16()
+    } else {
+        n.to_i16()
+    }
+}
+
+/// Reads a big-endian unsigned 32-bit integer.
+pub fn sfnt_u32_be(data: [u8], off: u64) -> u32 fails { FontError } {
+    if off + 4u64 > data.len() {
+        fail FontError { message: "unexpected end of font data reading u32 at offset ${off}" }
+    }
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32()
+    let b2 = data[off + 2u64].to_u32()
+    let b3 = data[off + 3u64].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+/// Reads a 4-byte ASCII OpenType tag.
+pub fn sfnt_tag_at(data: [u8], off: u64) -> str fails { FontError } {
+    if off + 4u64 > data.len() {
+        fail FontError { message: "unexpected end of font data reading tag at offset ${off}" }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4u64)
+    for i in 0..4u64 {
+        buf.push_byte(data[off + i])
+    }
+    buf.to_str() catch {
+        std.Malformed { .. } => fail FontError { message: "invalid non-UTF8 table tag at offset ${off}" },
+    }
+}
+
+/// Appends a 4-byte OpenType tag, padding with spaces if shorter than 4 bytes.
+pub fn sfnt_push_tag(mut out: std.bytes.Bytes, tag: str) {
+    for i in 0..4u64 {
+        if i < tag.len() {
+            out.push_byte(tag.byte(i))
+        } else {
+            out.push_byte(32u8)
+        }
+    }
+}
+
+/// Wrapping 32-bit addition for OpenType checksums.
+@overflow(wrap)
+pub fn sfnt_wrap_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+/// Wrapping 32-bit subtraction for `head.checkSumAdjustment`.
+@overflow(wrap)
+pub fn sfnt_wrap_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+/// Computes the OpenType big-endian 32-bit table checksum (zero-padded to 4 bytes).
+pub fn sfnt_checksum(data: [u8]) -> u32 {
+    let sum: u32 = 0u32
+    let n = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = data[i].to_u32()
+        let b1 = if i + 1u64 < n { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if i + 2u64 < n { data[i + 2u64].to_u32() } else { 0u32 }
+        let b3 = if i + 3u64 < n { data[i + 3u64].to_u32() } else { 0u32 }
+        let word = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        sum = sfnt_wrap_add_u32(sum, word)
+        i += 4u64
+    }
+    sum
+}
+
+/// Pads `buf` with zero bytes until its length is a multiple of 4.
+pub fn sfnt_pad4(mut buf: std.bytes.Bytes) {
+    while (buf.len() & 3u64) != 0u64 {
+        buf.push_byte(0u8)
+    }
+}
+
+priv fn sfnt_padded_len(n: u64) -> u64 {
+    let rem = n & 3u64
+    if rem == 0u64 {
+        n
+    } else {
+        n + (4u64 - rem)
+    }
+}
+
+priv fn sfnt_i16_from_u64(v: u64) -> i16 {
+    let n = (v & 65535u64).to_i64()
+    if n >= 32768i64 {
+        (n - 65536i64).to_i16()
+    } else {
+        n.to_i16()
+    }
+}
+
+priv fn sfnt_standard_mac_glyphs() -> Vec<str> {
+    [
+        ".notdef", ".null", "nonmarkingreturn", "space", "exclam", "quotedbl", "numbersign", "dollar",
+        "percent", "ampersand", "quotesingle", "parenleft", "parenright", "asterisk", "plus", "comma",
+        "hyphen", "period", "slash", "zero", "one", "two", "three", "four",
+        "five", "six", "seven", "eight", "nine", "colon", "semicolon", "less",
+        "equal", "greater", "question", "at", "A", "B", "C", "D",
+        "E", "F", "G", "H", "I", "J", "K", "L",
+        "M", "N", "O", "P", "Q", "R", "S", "T",
+        "U", "V", "W", "X", "Y", "Z", "bracketleft", "backslash",
+        "bracketright", "asciicircum", "underscore", "grave", "a", "b", "c", "d",
+        "e", "f", "g", "h", "i", "j", "k", "l",
+        "m", "n", "o", "p", "q", "r", "s", "t",
+        "u", "v", "w", "x", "y", "z", "braceleft", "bar",
+        "braceright", "asciitilde", "Adieresis", "Aring", "Ccedilla", "Eacute", "Ntilde", "Odieresis",
+        "Udieresis", "aacute", "agrave", "acircumflex", "adieresis", "atilde", "aring", "ccedilla",
+        "eacute", "egrave", "ecircumflex", "edieresis", "iacute", "igrave", "icircumflex", "idieresis",
+        "ntilde", "oacute", "ograve", "ocircumflex", "odieresis", "otilde", "uacute", "ugrave",
+        "ucircumflex", "udieresis", "dagger", "degree", "cent", "sterling", "section", "bullet",
+        "paragraph", "germandbls", "registered", "copyright", "trademark", "acute", "dieresis", "notequal",
+        "AE", "Oslash", "infinity", "plusminus", "lessequal", "greaterequal", "yen", "mu",
+        "partialdiff", "summation", "product", "pi", "integral", "ordfeminine", "ordmasculine", "Omega",
+        "ae", "oslash", "questiondown", "exclamdown", "logicalnot", "radical", "florin", "approxequal",
+        "Delta", "guillemotleft", "guillemotright", "ellipsis", "nonbreakingspace", "Agrave", "Atilde", "Otilde",
+        "OE", "oe", "endash", "emdash", "quotedblleft", "quotedblright", "quoteleft", "quoteright",
+        "divide", "lozenge", "ydieresis", "Ydieresis", "fraction", "currency", "guilsinglleft", "guilsinglright",
+        "fi", "fl", "daggerdbl", "periodcentered", "quotesinglbase", "quotedblbase", "perthousand", "Acircumflex",
+        "Ecircumflex", "Aacute", "Edieresis", "Egrave", "Iacute", "Icircumflex", "Idieresis", "Igrave",
+        "Oacute", "Ocircumflex", "apple", "Ograve", "Uacute", "Ucircumflex", "Ugrave", "dotlessi",
+        "circumflex", "tilde", "macron", "breve", "dotaccent", "ring", "cedilla", "hungarumlaut",
+        "ogonek", "caron", "Lslash", "lslash", "Scaron", "scaron", "Zcaron", "zcaron",
+        "brokenbar", "Eth", "eth", "Yacute", "yacute", "Thorn", "thorn", "minus",
+        "multiply", "onesuperior", "twosuperior", "threesuperior", "onehalf", "onequarter", "threequarters", "franc",
+        "Gbreve", "gbreve", "Idotaccent", "Scedilla", "scedilla", "Cacute", "cacute", "Ccaron",
+        "ccaron", "dcroat",
+    ]
+}
+
+priv fn sfnt_decode_utf16be(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = data.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let u = (data[i].to_u32() << 8) | data[i + 1u64].to_u32()
+        i += 2u64
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < n {
+            let lo = (data[i].to_u32() << 8) | data[i + 1u64].to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                i += 2u64
+                let cp = 0x10000u32 + ((u - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                let _w = out.push_scalar(cp)
+                continue
+            }
+        }
+        let _w = out.push_scalar(u)
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn sfnt_decode_latin1(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..data.len() {
+        let _w = out.push_scalar(data[i].to_u32())
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn sfnt_parse_family_name(name_table: [u8]) -> str fails { FontError } {
+    if name_table.len() < 6u64 {
+        return "Sinhala Unicode"
+    }
+    let count = sfnt_u16_be(name_table, 2u64)?.to_u64()
+    let str_off = sfnt_u16_be(name_table, 4u64)?.to_u64()
+    let best_score: i64 = -1i64
+    let best_name = ""
+    for i in 0..count {
+        let rec = 6u64 + i * 12u64
+        if rec + 12u64 > name_table.len() {
+            break
+        }
+        let pid = sfnt_u16_be(name_table, rec)?
+        let eid = sfnt_u16_be(name_table, rec + 2u64)?
+        let lid = sfnt_u16_be(name_table, rec + 4u64)?
+        let nid = sfnt_u16_be(name_table, rec + 6u64)?
+        let length = sfnt_u16_be(name_table, rec + 8u64)?.to_u64()
+        let offset = sfnt_u16_be(name_table, rec + 10u64)?.to_u64()
+        if nid != 1u16 && nid != 16u16 {
+            continue
+        }
+        let start = str_off + offset
+        let end = start + length
+        if end > name_table.len() || length == 0u64 {
+            continue
+        }
+        let slice = name_table[start..end]
+        let decoded = if pid == 3u16 || pid == 0u16 {
+            sfnt_decode_utf16be(slice)
+        } else if pid == 1u16 {
+            sfnt_decode_latin1(slice)
+        } else {
+            ""
+        }
+        let trimmed = decoded.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let score: i64 = 0i64
+        if nid == 16u16 {
+            score += 100i64
+        }
+        if pid == 3u16 && eid == 1u16 && lid == 0x0409u16 {
+            score += 40i64
+        } else if pid == 3u16 && eid == 1u16 {
+            score += 30i64
+        } else if pid == 3u16 && eid == 10u16 {
+            score += 25i64
+        } else if pid == 1u16 && eid == 0u16 && lid == 0u16 {
+            score += 20i64
+        } else if pid == 1u16 {
+            score += 10i64
+        }
+        if score > best_score {
+            best_score = score
+            best_name = trimmed
+        }
+    }
+    if best_name.is_empty() {
+        "Sinhala Unicode"
+    } else {
+        best_name
+    }
+}
+
+priv fn sfnt_parse_post_names(post: [u8], num_glyphs: u16) -> Vec<str> fails { FontError } {
+    let ng = num_glyphs.to_u64()
+    let names: Vec<str> = []
+    if post.len() < 4u64 {
+        for gid in 0..ng {
+            if gid == 0u64 {
+                names.push(".notdef")
+            } else {
+                names.push("glyph${gid}")
+            }
+        }
+        return names
+    }
+    let fmt = sfnt_u32_be(post, 0u64)?
+    let mac = sfnt_standard_mac_glyphs()
+    if fmt == 0x00010000u32 {
+        for gid in 0..ng {
+            if gid < mac.len() {
+                names.push(mac[gid].clone())
+            } else {
+                names.push("glyph${gid}")
+            }
+        }
+        return names
+    }
+    if fmt == 0x00020000u32 && post.len() >= 34u64 {
+        let count = sfnt_u16_be(post, 32u64)?.to_u64()
+        let idx_end = 34u64 + count * 2u64
+        if idx_end <= post.len() {
+            let extras: Vec<str> = []
+            let pos = idx_end
+            while pos < post.len() {
+                let slen = post[pos].to_u64()
+                pos += 1u64
+                if pos + slen > post.len() {
+                    break
+                }
+                let sbuf = std.bytes.Bytes.with_capacity(slen)
+                for k in 0..slen {
+                    sbuf.push_byte(post[pos + k])
+                }
+                let s = sbuf.to_str() catch { std.Malformed { .. } => "" }
+                extras.push(s)
+                pos += slen
+            }
+            for gid in 0..ng {
+                if gid < count {
+                    let gi = sfnt_u16_be(post, 34u64 + gid * 2u64)?.to_u64()
+                    if gi < 258u64 {
+                        names.push(mac[gi].clone())
+                    } else {
+                        let ei = gi - 258u64
+                        if ei < extras.len() && !extras[ei].is_empty() {
+                            names.push(extras[ei].clone())
+                        } else {
+                            names.push("glyph${gid}")
+                        }
+                    }
+                } else {
+                    names.push("glyph${gid}")
+                }
+            }
+            return names
+        }
+    }
+    // Format 3.0 or fallback
+    for gid in 0..ng {
+        if gid == 0u64 {
+            names.push(".notdef")
+        } else {
+            names.push("glyph${gid}")
+        }
+    }
+    names
+}
+
+priv fn sfnt_parse_cmap_subtable(cmap: [u8], off: u64, pid: u16, eid: u16) -> Option<CmapSubtable> fails { FontError } {
+    if off + 2u64 > cmap.len() {
+        return .None
+    }
+    let fmt = sfnt_u16_be(cmap, off)?
+    let mapping: Map<u32, u16> = Map.new()
+    if fmt == 0u16 {
+        if off + 262u64 > cmap.len() {
+            return .None
+        }
+        for c in 0..256u64 {
+            let gid = cmap[off + 6u64 + c].to_u16()
+            if gid != 0u16 {
+                mapping.insert(c.to_u32(), gid)
+            }
+        }
+        return .Some(CmapSubtable { platform_id: pid, encoding_id: eid, format: fmt, mapping })
+    }
+    if fmt == 4u16 {
+        if off + 16u64 > cmap.len() {
+            return .None
+        }
+        let seg_count_x2 = sfnt_u16_be(cmap, off + 6u64)?.to_u64()
+        let seg_count = seg_count_x2 / 2u64
+        let end_off = off + 14u64
+        let start_off = end_off + seg_count_x2 + 2u64
+        let delta_off = start_off + seg_count_x2
+        let range_off = delta_off + seg_count_x2
+        if range_off + seg_count_x2 > cmap.len() {
+            return .None
+        }
+        for s in 0..seg_count {
+            let end_cp = sfnt_u16_be(cmap, end_off + s * 2u64)?.to_u64()
+            let start_cp = sfnt_u16_be(cmap, start_off + s * 2u64)?.to_u64()
+            let id_delta = sfnt_i16_be(cmap, delta_off + s * 2u64)?.to_i64()
+            let ro_pos = range_off + s * 2u64
+            let id_range_off = sfnt_u16_be(cmap, ro_pos)?.to_u64()
+            if start_cp == 0xFFFFu64 && end_cp == 0xFFFFu64 {
+                break
+            }
+            if start_cp > end_cp {
+                continue
+            }
+            let cp = start_cp
+            while cp <= end_cp {
+                let gid_u64: u64 = 0u64
+                if id_range_off == 0u64 {
+                    let g = (cp.to_i64() + id_delta) & 65535i64
+                    gid_u64 = g.to_u64()
+                } else {
+                    let g_off = ro_pos + id_range_off + (cp - start_cp) * 2u64
+                    if g_off + 2u64 <= cmap.len() {
+                        let raw_g = sfnt_u16_be(cmap, g_off)?.to_i64()
+                        if raw_g != 0i64 {
+                            gid_u64 = ((raw_g + id_delta) & 65535i64).to_u64()
+                        }
+                    }
+                }
+                if gid_u64 != 0u64 {
+                    mapping.insert(cp.to_u32(), gid_u64.to_u16())
+                }
+                if cp == 0xFFFFu64 {
+                    break
+                }
+                cp += 1u64
+            }
+        }
+        return .Some(CmapSubtable { platform_id: pid, encoding_id: eid, format: fmt, mapping })
+    }
+    if fmt == 6u16 {
+        if off + 10u64 > cmap.len() {
+            return .None
+        }
+        let first = sfnt_u16_be(cmap, off + 6u64)?.to_u64()
+        let count = sfnt_u16_be(cmap, off + 8u64)?.to_u64()
+        if off + 10u64 + count * 2u64 > cmap.len() {
+            return .None
+        }
+        for i in 0..count {
+            let gid = sfnt_u16_be(cmap, off + 10u64 + i * 2u64)?
+            if gid != 0u16 {
+                mapping.insert((first + i).to_u32(), gid)
+            }
+        }
+        return .Some(CmapSubtable { platform_id: pid, encoding_id: eid, format: fmt, mapping })
+    }
+    if fmt == 12u16 {
+        if off + 16u64 > cmap.len() {
+            return .None
+        }
+        let num_groups = sfnt_u32_be(cmap, off + 12u64)?.to_u64()
+        if off + 16u64 + num_groups * 12u64 > cmap.len() {
+            return .None
+        }
+        for g in 0..num_groups {
+            let g_off = off + 16u64 + g * 12u64
+            let sc = sfnt_u32_be(cmap, g_off)?.to_u64()
+            let ec = sfnt_u32_be(cmap, g_off + 4u64)?.to_u64()
+            let sg = sfnt_u32_be(cmap, g_off + 8u64)?.to_u64()
+            if sc > ec || ec > 0x10FFFFu64 {
+                continue
+            }
+            let cp = sc
+            while cp <= ec {
+                let gid = sg + (cp - sc)
+                if gid != 0u64 && gid <= 65535u64 {
+                    mapping.insert(cp.to_u32(), gid.to_u16())
+                }
+                cp += 1u64
+            }
+        }
+        return .Some(CmapSubtable { platform_id: pid, encoding_id: eid, format: fmt, mapping })
+    }
+    // Format 14 (variation sequences) or unsupported formats are skipped.
+    .None
+}
+
+priv fn sfnt_cmap_priority(sub: CmapSubtable) -> i64 {
+    if sub.platform_id == 3u16 && sub.encoding_id == 10u16 {
+        100i64
+    } else if sub.platform_id == 0u16 && sub.encoding_id == 4u16 {
+        90i64
+    } else if sub.platform_id == 3u16 && sub.encoding_id == 1u16 {
+        80i64
+    } else if sub.platform_id == 0u16 && sub.encoding_id == 3u16 {
+        70i64
+    } else if sub.platform_id == 0u16 {
+        50i64
+    } else if sub.platform_id == 3u16 {
+        40i64
+    } else {
+        10i64
+    }
+}
+
+/// Parses a static TrueType (.ttf) SFNT binary into structured metadata and raw tables.
+pub fn parse_sfnt(data: [u8]) -> ParsedFont fails { FontError } {
+    if data.len() < 12u64 {
+        fail FontError { message: "font file is too short to contain an SFNT header" }
+    }
+    let sfnt_ver = sfnt_u32_be(data, 0u64)?
+    if sfnt_ver != 0x00010000u32 && sfnt_ver != 0x74727565u32 {
+        fail FontError { message: "Choose a static TrueType (.ttf) font with glyf outlines" }
+    }
+    let num_tables = sfnt_u16_be(data, 4u64)?.to_u64()
+    if 12u64 + num_tables * 16u64 > data.len() {
+        fail FontError { message: "SFNT table directory extends past end of file" }
+    }
+    let tables: Map<str, Vec<u8>> = Map.new()
+    let table_order: Vec<str> = []
+    for i in 0..num_tables {
+        let rec = 12u64 + i * 16u64
+        let tag = sfnt_tag_at(data, rec)?
+        let off = sfnt_u32_be(data, rec + 8u64)?.to_u64()
+        let length = sfnt_u32_be(data, rec + 12u64)?.to_u64()
+        if off + length > data.len() {
+            fail FontError { message: "table '${tag}' extends past end of file" }
+        }
+        let body: Vec<u8> = Vec.with_capacity(length)
+        for k in 0..length {
+            body.push(data[off + k])
+        }
+        if !tables.contains(tag) {
+            table_order.push(tag.clone())
+        }
+        tables.insert(tag, body)
+    }
+
+    if tables.contains("fvar") {
+        fail FontError { message: "Choose a static TrueType (.ttf) font with glyf outlines" }
+    }
+    let required: Vec<str> = ["head", "hhea", "maxp", "hmtx", "loca", "glyf", "cmap", "name", "post", "OS/2"]
+    for req in required {
+        if !tables.contains(req) {
+            fail FontError { message: "Choose a static TrueType (.ttf) font with glyf outlines (missing '${req}')" }
+        }
+    }
+
+    let head = tables.get_view("head")
+    let .Some(head_tbl) = head else { fail FontError { message: "missing head table" } }
+    if head_tbl.len() < 54u64 {
+        fail FontError { message: "head table too short" }
+    }
+    let units_per_em = sfnt_u16_be(head_tbl.view_of(), 18u64)?
+    let index_to_loc_format = sfnt_i16_be(head_tbl.view_of(), 50u64)?
+
+    let .Some(maxp_tbl) = tables.get_view("maxp") else { fail FontError { message: "missing maxp table" } }
+    if maxp_tbl.len() < 6u64 {
+        fail FontError { message: "maxp table too short" }
+    }
+    let num_glyphs = sfnt_u16_be(maxp_tbl.view_of(), 4u64)?
+
+    let .Some(hhea_tbl) = tables.get_view("hhea") else { fail FontError { message: "missing hhea table" } }
+    if hhea_tbl.len() < 36u64 {
+        fail FontError { message: "hhea table too short" }
+    }
+    let num_hmetrics = sfnt_u16_be(hhea_tbl.view_of(), 34u64)?
+
+    let .Some(hmtx_tbl) = tables.get_view("hmtx") else { fail FontError { message: "missing hmtx table" } }
+    let ng = num_glyphs.to_u64()
+    let nhm = num_hmetrics.to_u64()
+    let advance_widths: Vec<u16> = Vec.with_capacity(ng)
+    let lsbs: Vec<i16> = Vec.with_capacity(ng)
+    let last_aw: u16 = 0u16
+    for gid in 0..ng {
+        if gid < nhm {
+            let off = gid * 4u64
+            let aw = sfnt_u16_be(hmtx_tbl.view_of(), off)?
+            let lsb = sfnt_i16_be(hmtx_tbl.view_of(), off + 2u64)?
+            last_aw = aw
+            advance_widths.push(aw)
+            lsbs.push(lsb)
+        } else {
+            let off = nhm * 4u64 + (gid - nhm) * 2u64
+            let lsb = if off + 2u64 <= hmtx_tbl.len() {
+                sfnt_i16_be(hmtx_tbl.view_of(), off)?
+            } else {
+                0i16
+            }
+            advance_widths.push(last_aw)
+            lsbs.push(lsb)
+        }
+    }
+
+    let .Some(loca_tbl) = tables.get_view("loca") else { fail FontError { message: "missing loca table" } }
+    let loca_offsets: Vec<u64> = Vec.with_capacity(ng + 1u64)
+    for i in 0..(ng + 1u64) {
+        if index_to_loc_format == 0i16 {
+            let o = sfnt_u16_be(loca_tbl.view_of(), i * 2u64)?.to_u64() * 2u64
+            loca_offsets.push(o)
+        } else {
+            let o = sfnt_u32_be(loca_tbl.view_of(), i * 4u64)?.to_u64()
+            loca_offsets.push(o)
+        }
+    }
+
+    let .Some(name_tbl) = tables.get_view("name") else { fail FontError { message: "missing name table" } }
+    let family_name = sfnt_parse_family_name(name_tbl.view_of())?
+
+    let .Some(post_tbl) = tables.get_view("post") else { fail FontError { message: "missing post table" } }
+    let glyph_names = sfnt_parse_post_names(post_tbl.view_of(), num_glyphs)?
+
+    let .Some(cmap_tbl) = tables.get_view("cmap") else { fail FontError { message: "missing cmap table" } }
+    if cmap_tbl.len() < 4u64 {
+        fail FontError { message: "cmap table too short" }
+    }
+    let cmap_count = sfnt_u16_be(cmap_tbl.view_of(), 2u64)?.to_u64()
+    let cmap_subtables: Vec<CmapSubtable> = []
+    let best_cmap: Map<u32, u16> = Map.new()
+    let best_prio: i64 = -1i64
+    for i in 0..cmap_count {
+        let rec = 4u64 + i * 8u64
+        if rec + 8u64 > cmap_tbl.len() {
+            break
+        }
+        let pid = sfnt_u16_be(cmap_tbl.view_of(), rec)?
+        let eid = sfnt_u16_be(cmap_tbl.view_of(), rec + 2u64)?
+        let sub_off = sfnt_u32_be(cmap_tbl.view_of(), rec + 4u64)?.to_u64()
+        if sfnt_parse_cmap_subtable(cmap_tbl.view_of(), sub_off, pid, eid)? is .Some(sub) {
+            let prio = sfnt_cmap_priority(sub)
+            if prio > best_prio && sub.mapping.len() > 0u64 {
+                best_prio = prio
+                best_cmap = sub.mapping.clone()
+            }
+            cmap_subtables.push(sub)
+        }
+    }
+
+    ParsedFont {
+        tables,
+        table_order,
+        num_glyphs,
+        index_to_loc_format,
+        num_hmetrics,
+        units_per_em,
+        glyph_names,
+        advance_widths,
+        lsbs,
+        cmap_subtables,
+        best_cmap,
+        loca_offsets,
+        family_name,
+    }
+}
+
+priv fn sfnt_fmt_coord(v: f64) -> str {
+    let r = std.f64.round(v)
+    if std.f64.abs(v - r) < 0.005 {
+        "${r.to_i64()}"
+    } else {
+        let scaled = std.f64.round(v * 100.0).to_i64()
+        let neg = scaled < 0i64
+        let abs_v = if neg { -scaled } else { scaled }.to_u64()
+        let whole = abs_v / 100u64
+        let frac = abs_v % 100u64
+        let out = if neg { "-${whole}." } else { "${whole}." }
+        if frac < 10u64 {
+            out.push("0${frac}")
+        } else if frac % 10u64 == 0u64 {
+            out.push("${frac / 10u64}")
+        } else {
+            out.push("${frac}")
+        }
+        out
+    }
+}
+
+priv fn sfnt_f2dot14(raw: i16) -> f64 {
+    raw.to_f64() / 16384.0
+}
+
+priv fn sfnt_decode_glyph_contours(
+    glyf: [u8],
+    loca: [u64],
+    num_glyphs: u64,
+    gid: u64,
+    depth: u64,
+) -> Vec<Vec<Point2>> fails { FontError } {
+    let contours: Vec<Vec<Point2>> = []
+    if gid >= num_glyphs || gid + 1u64 >= loca.len() || depth > 16u64 {
+        return contours
+    }
+    let start = loca[gid]
+    let end = loca[gid + 1u64]
+    if start >= end || end > glyf.len() || end - start < 10u64 {
+        return contours
+    }
+    let g = glyf[start..end]
+    let nc = sfnt_i16_be(g, 0u64)?.to_i64()
+    if nc > 0i64 {
+        let n_contours = nc.to_u64()
+        let pos: u64 = 10u64
+        if pos + n_contours * 2u64 > g.len() {
+            return contours
+        }
+        let end_pts: Vec<u64> = Vec.with_capacity(n_contours)
+        for _c in 0..n_contours {
+            end_pts.push(sfnt_u16_be(g, pos)?.to_u64())
+            pos += 2u64
+        }
+        if pos + 2u64 > g.len() {
+            return contours
+        }
+        let instr_len = sfnt_u16_be(g, pos)?.to_u64()
+        pos += 2u64 + instr_len
+        let n_pts = end_pts[n_contours - 1u64] + 1u64
+        let flags: Vec<u8> = Vec.with_capacity(n_pts)
+        while flags.len() < n_pts && pos < g.len() {
+            let fl = g[pos]
+            pos += 1u64
+            flags.push(fl)
+            if (fl & 8u8) != 0u8 && pos < g.len() {
+                let repeat = g[pos].to_u64()
+                pos += 1u64
+                for _r in 0..repeat {
+                    if flags.len() < n_pts {
+                        flags.push(fl)
+                    }
+                }
+            }
+        }
+        if flags.len() < n_pts {
+            return contours
+        }
+        let xs: Vec<i64> = Vec.with_capacity(n_pts)
+        let cur_x: i64 = 0i64
+        for i in 0..n_pts {
+            let fl = flags[i]
+            if (fl & 2u8) != 0u8 {
+                if pos >= g.len() {
+                    return contours
+                }
+                let dx = g[pos].to_i64()
+                pos += 1u64
+                if (fl & 16u8) != 0u8 {
+                    cur_x += dx
+                } else {
+                    cur_x -= dx
+                }
+            } else if (fl & 16u8) == 0u8 {
+                if pos + 2u64 > g.len() {
+                    return contours
+                }
+                cur_x += sfnt_i16_be(g, pos)?.to_i64()
+                pos += 2u64
+            }
+            xs.push(cur_x)
+        }
+        let ys: Vec<i64> = Vec.with_capacity(n_pts)
+        let cur_y: i64 = 0i64
+        for i in 0..n_pts {
+            let fl = flags[i]
+            if (fl & 4u8) != 0u8 {
+                if pos >= g.len() {
+                    return contours
+                }
+                let dy = g[pos].to_i64()
+                pos += 1u64
+                if (fl & 32u8) != 0u8 {
+                    cur_y += dy
+                } else {
+                    cur_y -= dy
+                }
+            } else if (fl & 32u8) == 0u8 {
+                if pos + 2u64 > g.len() {
+                    return contours
+                }
+                cur_y += sfnt_i16_be(g, pos)?.to_i64()
+                pos += 2u64
+            }
+            ys.push(cur_y)
+        }
+        let pt_start: u64 = 0u64
+        for c in 0..n_contours {
+            let pt_end = end_pts[c] + 1u64
+            let c_pts: Vec<Point2> = []
+            for i in pt_start..pt_end {
+                c_pts.push(Point2 {
+                    x: xs[i].to_f64(),
+                    y: ys[i].to_f64(),
+                    on_curve: (flags[i] & 1u8) != 0u8,
+                })
+            }
+            if c_pts.len() > 0u64 {
+                contours.push(c_pts)
+            }
+            pt_start = pt_end
+        }
+        return contours
+    }
+    if nc < 0i64 {
+        let pos: u64 = 10u64
+        loop {
+            if pos + 4u64 > g.len() {
+                break
+            }
+            let cflags = sfnt_u16_be(g, pos)?
+            let comp_gid = sfnt_u16_be(g, pos + 2u64)?.to_u64()
+            pos += 4u64
+            let arg1: i64 = 0i64
+            let arg2: i64 = 0i64
+            if (cflags & 0x0001u16) != 0u16 {
+                if pos + 4u64 > g.len() {
+                    break
+                }
+                arg1 = sfnt_i16_be(g, pos)?.to_i64()
+                arg2 = sfnt_i16_be(g, pos + 2u64)?.to_i64()
+                pos += 4u64
+            } else {
+                if pos + 2u64 > g.len() {
+                    break
+                }
+                let a1 = g[pos].to_i64()
+                let a2 = g[pos + 1u64].to_i64()
+                arg1 = if a1 >= 128i64 { a1 - 256i64 } else { a1 }
+                arg2 = if a2 >= 128i64 { a2 - 256i64 } else { a2 }
+                pos += 2u64
+            }
+            let tx = if (cflags & 0x0002u16) != 0u16 { arg1.to_f64() } else { 0.0 }
+            let ty = if (cflags & 0x0002u16) != 0u16 { arg2.to_f64() } else { 0.0 }
+            let m00 = 1.0
+            let m01 = 0.0
+            let m10 = 0.0
+            let m11 = 1.0
+            if (cflags & 0x0008u16) != 0u16 {
+                if pos + 2u64 > g.len() {
+                    break
+                }
+                let s = sfnt_f2dot14(sfnt_i16_be(g, pos)?)
+                m00 = s
+                m11 = s
+                pos += 2u64
+            } else if (cflags & 0x0040u16) != 0u16 {
+                if pos + 4u64 > g.len() {
+                    break
+                }
+                m00 = sfnt_f2dot14(sfnt_i16_be(g, pos)?)
+                m11 = sfnt_f2dot14(sfnt_i16_be(g, pos + 2u64)?)
+                pos += 4u64
+            } else if (cflags & 0x0080u16) != 0u16 {
+                if pos + 8u64 > g.len() {
+                    break
+                }
+                m00 = sfnt_f2dot14(sfnt_i16_be(g, pos)?)
+                m01 = sfnt_f2dot14(sfnt_i16_be(g, pos + 2u64)?)
+                m10 = sfnt_f2dot14(sfnt_i16_be(g, pos + 4u64)?)
+                m11 = sfnt_f2dot14(sfnt_i16_be(g, pos + 6u64)?)
+                pos += 8u64
+            }
+            let sub = sfnt_decode_glyph_contours(glyf, loca, num_glyphs, comp_gid, depth + 1u64)?
+            for sc in sub {
+                let transformed: Vec<Point2> = Vec.with_capacity(sc.len())
+                for pt in sc {
+                    transformed.push(Point2 {
+                        x: m00 * pt.x + m10 * pt.y + tx,
+                        y: m01 * pt.x + m11 * pt.y + ty,
+                        on_curve: pt.on_curve,
+                    })
+                }
+                contours.push(transformed)
+            }
+            if (cflags & 0x0020u16) == 0u16 {
+                break
+            }
+        }
+    }
+    contours
+}
+
+/// Decodes a TrueType glyph (simple or composite) into an SVG path string and bounding box.
+pub fn sfnt_glyph_outline(font: ParsedFont, gid: u16) -> GlyphOutline fails { FontError } {
+    let empty_bbox = GlyphBBox { x_min: 0.0, y_min: 0.0, x_max: 0.0, y_max: 0.0 }
+    let .Some(glyf_tbl) = font.tables.get_view("glyf") else {
+        return GlyphOutline { bbox: empty_bbox, svg_path: "", has_outline: false }
+    }
+    let contours = sfnt_decode_glyph_contours(
+        glyf_tbl.view_of(),
+        font.loca_offsets.view_of(),
+        font.num_glyphs.to_u64(),
+        gid.to_u64(),
+        0u64,
+    )?
+    if contours.is_empty() {
+        return GlyphOutline { bbox: empty_bbox, svg_path: "", has_outline: false }
+    }
+    let first = contours[0][0]
+    let x_min = first.x
+    let y_min = first.y
+    let x_max = first.x
+    let y_max = first.y
+    let path = ""
+    for contour in contours {
+        let n = contour.len()
+        if n == 0u64 {
+            continue
+        }
+        for pt in contour {
+            if pt.x < x_min { x_min = pt.x }
+            if pt.y < y_min { y_min = pt.y }
+            if pt.x > x_max { x_max = pt.x }
+            if pt.y > y_max { y_max = pt.y }
+        }
+        let start_x = contour[0].x
+        let start_y = contour[0].y
+        let first_idx: u64 = 0u64
+        if contour[0].on_curve {
+            first_idx = 1u64
+        } else {
+            let last = contour[n - 1u64]
+            if last.on_curve {
+                start_x = last.x
+                start_y = last.y
+                first_idx = 0u64
+            } else {
+                start_x = (last.x + contour[0].x) * 0.5
+                start_y = (last.y + contour[0].y) * 0.5
+                first_idx = 0u64
+            }
+        }
+        path.push("M${sfnt_fmt_coord(start_x)} ${sfnt_fmt_coord(start_y)}")
+        let i = first_idx
+        while i < n {
+            let p = contour[i]
+            if p.on_curve {
+                path.push("L${sfnt_fmt_coord(p.x)} ${sfnt_fmt_coord(p.y)}")
+                i += 1u64
+            } else {
+                let next_p = if i + 1u64 < n {
+                    contour[i + 1u64]
+                } else {
+                    Point2 { x: start_x, y: start_y, on_curve: true }
+                }
+                if next_p.on_curve {
+                    path.push("Q${sfnt_fmt_coord(p.x)} ${sfnt_fmt_coord(p.y)} ${sfnt_fmt_coord(next_p.x)} ${sfnt_fmt_coord(next_p.y)}")
+                    i += 2u64
+                } else {
+                    let mx = (p.x + next_p.x) * 0.5
+                    let my = (p.y + next_p.y) * 0.5
+                    path.push("Q${sfnt_fmt_coord(p.x)} ${sfnt_fmt_coord(p.y)} ${sfnt_fmt_coord(mx)} ${sfnt_fmt_coord(my)}")
+                    i += 1u64
+                }
+            }
+        }
+        path.push("Z")
+    }
+    GlyphOutline {
+        bbox: GlyphBBox { x_min, y_min, x_max, y_max },
+        svg_path: path,
+        has_outline: !path.is_empty(),
+    }
+}
+
+/// Plans empty joiner glyphs (`uni200C`, `uni200D`) so `.fea` compilation knows their final glyph IDs.
+pub fn sfnt_plan_joiners(font: ParsedFont, input_cmap: Map<u32, str>) -> JoinerPlan {
+    let glyph_names = font.glyph_names.clone()
+    let name_set: Set<str> = Set.new()
+    let name_to_gid: Map<str, u16> = Map.new()
+    for i in 0..glyph_names.len() {
+        let nm = glyph_names[i].clone()
+        let _ins = name_set.insert(nm.clone())
+        if !name_to_gid.contains(nm) {
+            name_to_gid.insert(nm, i.to_u16())
+        }
+    }
+    let cmap = input_cmap.clone()
+    let added: u64 = 0u64
+    let joiner_cps: Vec<u32> = [0x200Cu32, 0x200Du32]
+    let joiner_names: Vec<str> = ["uni200C", "uni200D"]
+    for idx in 0..2u64 {
+        let cp = joiner_cps[idx]
+        if cmap.contains(cp) {
+            continue
+        }
+        let nm = joiner_names[idx].clone()
+        while name_set.contains(nm) {
+            nm.push(".joiner")
+        }
+        let gid = glyph_names.len().to_u16()
+        glyph_names.push(nm.clone())
+        let _ins = name_set.insert(nm.clone())
+        name_to_gid.insert(nm.clone(), gid)
+        cmap.insert(cp, nm)
+        added += 1u64
+    }
+    JoinerPlan { glyph_names, name_to_gid, cmap, added_joiners: added }
+}
+
+priv fn sfnt_build_cmap_format4(cp_to_gid: Map<u32, u16>) -> Vec<u8> {
+    let cps: Vec<u32> = []
+    let keys = cp_to_gid.keys_view()
+    for i in 0..keys.len() {
+        if keys[i] <= 0xFFFFu32 {
+            cps.push(keys[i])
+        }
+    }
+    cps.sort()
+
+    // Group contiguous (cp, gid) runs where gid - cp is constant.
+    let seg_starts: Vec<u32> = []
+    let seg_ends: Vec<u32> = []
+    let seg_deltas: Vec<i16> = []
+    let i: u64 = 0u64
+    while i < cps.len() {
+        let s_cp = cps[i]
+        let s_gid = cp_to_gid.lookup(s_cp) ?? 0u16
+        let e_cp = s_cp
+        let e_gid = s_gid
+        let j = i + 1u64
+        while j < cps.len() {
+            let n_cp = cps[j]
+            let n_gid = cp_to_gid.lookup(n_cp) ?? 0u16
+            if n_cp == e_cp + 1u32 && n_gid == e_gid + 1u16 {
+                e_cp = n_cp
+                e_gid = n_gid
+                j += 1u64
+            } else {
+                break
+            }
+        }
+        let delta = (s_gid.to_i64() - s_cp.to_i64()) & 65535i64
+        seg_starts.push(s_cp)
+        seg_ends.push(e_cp)
+        seg_deltas.push(sfnt_i16_from_u64(delta.to_u64()))
+        i = j
+    }
+    // Sentinel segment
+    seg_starts.push(0xFFFFu32)
+    seg_ends.push(0xFFFFu32)
+    seg_deltas.push(1i16)
+
+    let seg_count = seg_starts.len()
+    let seg_count_x2 = seg_count * 2u64
+    let entry_selector: u64 = 0u64
+    let search_range: u64 = 2u64
+    while search_range * 2u64 <= seg_count_x2 {
+        search_range *= 2u64
+        entry_selector += 1u64
+    }
+    let range_shift = seg_count_x2 - search_range
+    let sub_len = 16u64 + seg_count * 8u64
+
+    let sub = std.bytes.Bytes.with_capacity(sub_len)
+    sub.push_u16_be(4u16)
+    sub.push_u16_be(sub_len.to_u16())
+    sub.push_u16_be(0u16)
+    sub.push_u16_be(seg_count_x2.to_u16())
+    sub.push_u16_be(search_range.to_u16())
+    sub.push_u16_be(entry_selector.to_u16())
+    sub.push_u16_be(range_shift.to_u16())
+    for ec in seg_ends {
+        sub.push_u16_be(ec.to_u16())
+    }
+    sub.push_u16_be(0u16)
+    for sc in seg_starts {
+        sub.push_u16_be(sc.to_u16())
+    }
+    for d in seg_deltas {
+        sub.push_u16_be(d.to_u16())
+    }
+    for _k in 0..seg_count {
+        sub.push_u16_be(0u16)
+    }
+
+    // Full cmap table: PID=0 EID=3 and PID=3 EID=1 both pointing to Format 4 at offset 20.
+    let out = std.bytes.Bytes.with_capacity(20u64 + sub.len())
+    out.push_u16_be(0u16)
+    out.push_u16_be(2u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(3u16)
+    out.push_u32_be(20u32)
+    out.push_u16_be(3u16)
+    out.push_u16_be(1u16)
+    out.push_u32_be(20u32)
+    out.push_bytes(sub.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sfnt_build_post_v2(orig_post: [u8], glyph_names: [str]) -> Vec<u8> {
+    let mac = sfnt_standard_mac_glyphs()
+    let mac_map: Map<str, u16> = Map.new()
+    for i in 0..mac.len() {
+        mac_map.insert(mac[i].clone(), i.to_u16())
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x00020000u32)
+    if orig_post.len() >= 32u64 {
+        out.push_bytes(orig_post[4..32])
+    } else {
+        for _k in 0..28u64 {
+            out.push_byte(0u8)
+        }
+    }
+    out.push_u16_be(glyph_names.len().to_u16())
+    let extras: Vec<str> = []
+    let extra_map: Map<str, u16> = Map.new()
+    for i in 0..glyph_names.len() {
+        let nm = glyph_names[i]
+        if mac_map.lookup(nm) is .Some(mi) {
+            out.push_u16_be(mi)
+        } else if extra_map.lookup(nm) is .Some(ei) {
+            out.push_u16_be(ei)
+        } else {
+            let idx = (258u64 + extras.len()).to_u16()
+            extras.push(nm.clone())
+            extra_map.insert(nm.clone(), idx)
+            out.push_u16_be(idx)
+        }
+    }
+    for ex in extras {
+        let slen = if ex.len() > 255u64 { 255u64 } else { ex.len() }
+        out.push_byte(slen.to_u8())
+        for j in 0..slen {
+            out.push_byte(ex.byte(j))
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sfnt_assemble(tables: Map<str, Vec<u8>>) -> Vec<u8> fails { FontError } {
+    let tags: Vec<str> = []
+    let keys = tables.keys_view()
+    for i in 0..keys.len() {
+        tags.push(keys[i].clone())
+    }
+    tags.sort()
+
+    let num_tables = tags.len()
+    let search_range: u64 = 16u64
+    let entry_selector: u64 = 0u64
+    while search_range * 2u64 <= num_tables * 16u64 {
+        search_range *= 2u64
+        entry_selector += 1u64
+    }
+    let range_shift = num_tables * 16u64 - search_range
+
+    let dir_end = 12u64 + num_tables * 16u64
+    let out = std.bytes.Bytes.with_capacity(dir_end)
+    out.push_u32_be(0x00010000u32)
+    out.push_u16_be(num_tables.to_u16())
+    out.push_u16_be(search_range.to_u16())
+    out.push_u16_be(entry_selector.to_u16())
+    out.push_u16_be(range_shift.to_u16())
+
+    // Zero placeholder directory entries.
+    for _i in 0..(num_tables * 16u64) {
+        out.push_byte(0u8)
+    }
+
+    let head_offset: u64 = 0u64
+    let has_head = false
+    for i in 0..num_tables {
+        let tag = tags[i]
+        let .Some(tbl) = tables.get_view(tag) else {
+            fail FontError { message: "internal error: missing table '${tag}'" }
+        }
+        let tbl_off = out.len()
+        let tbl_len = tbl.len()
+        if tag == "head" {
+            head_offset = tbl_off
+            has_head = true
+        }
+        let csum = sfnt_checksum(tbl.view_of())
+        out.push_bytes(tbl.view_of())
+        sfnt_pad4(mut out)
+        let rec = 12u64 + i * 16u64
+        for j in 0..4u64 {
+            let b = if j < tag.len() { tag.byte(j) } else { 32u8 }
+            out.set(rec + j, b)
+        }
+        out.put_u32_be(rec + 4u64, csum)
+        out.put_u32_be(rec + 8u64, tbl_off.to_u32())
+        out.put_u32_be(rec + 12u64, tbl_len.to_u32())
+    }
+
+    if has_head && head_offset + 12u64 <= out.len() {
+        out.put_u32_be(head_offset + 8u64, 0u32)
+        let whole_sum = sfnt_checksum(out.view_of())
+        let adj = sfnt_wrap_sub_u32(0xB1B0AFBAu32, whole_sum)
+        out.put_u32_be(head_offset + 8u64, adj)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Rebuilds a TrueType font with updated cmap, advance widths, joiner glyphs, post v2.0,
+/// OS/2 Sinhala Unicode bit, optional GSUB table, dropped DSIG, and valid checksums.
+pub fn sfnt_rebuild_ttf(
+    font: ParsedFont,
+    plan: JoinerPlan,
+    advance_overrides: Map<str, u16>,
+    gsub_table: [u8],
+) -> Vec<u8> fails { FontError } {
+    let tables = font.tables.clone()
+    let _removed_dsig = tables.remove("DSIG")
+
+    let old_ng = font.num_glyphs.to_u64()
+    let new_ng = plan.glyph_names.len()
+
+    // Copy original advance widths & lsbs, append (0, 0) for added joiner glyphs.
+    let aws = font.advance_widths.clone()
+    let lsbs = font.lsbs.clone()
+    while aws.len() < new_ng {
+        aws.push(0u16)
+        lsbs.push(0i16)
+    }
+    // Apply advance width overrides by glyph name.
+    let ov_keys = advance_overrides.keys_view()
+    for i in 0..ov_keys.len() {
+        let gname = ov_keys[i]
+        let aw = advance_overrides.lookup(gname) ?? 0u16
+        for gid in 0..old_ng {
+            if font.glyph_names[gid] == gname {
+                aws[gid] = aw
+            }
+        }
+    }
+
+    // Rebuild hmtx (all longHorMetric records).
+    let hmtx_buf = std.bytes.Bytes.with_capacity(new_ng * 4u64)
+    for gid in 0..new_ng {
+        hmtx_buf.push_u16_be(aws[gid])
+        hmtx_buf.push_u16_be(lsbs[gid].to_u16())
+    }
+    tables.insert("hmtx", std.bytes.Bytes.into_vec(move hmtx_buf))
+
+    // Append empty glyphs to glyf and rebuild long-format loca.
+    let .Some(old_glyf) = font.tables.get_view("glyf") else {
+        fail FontError { message: "missing glyf table" }
+    }
+    let new_glyf = std.bytes.Bytes.from_vec(old_glyf.to_owned())
+    let new_loca = std.bytes.Bytes.with_capacity((new_ng + 1u64) * 4u64)
+    for i in 0..(old_ng + 1u64) {
+        new_loca.push_u32_be(font.loca_offsets[i].to_u32())
+    }
+    let tail_off = font.loca_offsets[old_ng].to_u32()
+    for _j in old_ng..new_ng {
+        new_loca.push_u32_be(tail_off)
+    }
+    tables.insert("glyf", std.bytes.Bytes.into_vec(move new_glyf))
+    tables.insert("loca", std.bytes.Bytes.into_vec(move new_loca))
+
+    // Update head (indexToLocFormat = 1, zero checkSumAdjustment).
+    let .Some(old_head) = font.tables.get_view("head") else {
+        fail FontError { message: "missing head table" }
+    }
+    let head_buf = std.bytes.Bytes.from_vec(old_head.to_owned())
+    head_buf.put_u32_be(8u64, 0u32)
+    head_buf.put_u16_be(50u64, 1u16)
+    tables.insert("head", std.bytes.Bytes.into_vec(move head_buf))
+
+    // Update hhea (numberOfHMetrics = new_ng).
+    let .Some(old_hhea) = font.tables.get_view("hhea") else {
+        fail FontError { message: "missing hhea table" }
+    }
+    let hhea_buf = std.bytes.Bytes.from_vec(old_hhea.to_owned())
+    hhea_buf.put_u16_be(34u64, new_ng.to_u16())
+    tables.insert("hhea", std.bytes.Bytes.into_vec(move hhea_buf))
+
+    // Update maxp (numGlyphs = new_ng).
+    let .Some(old_maxp) = font.tables.get_view("maxp") else {
+        fail FontError { message: "missing maxp table" }
+    }
+    let maxp_buf = std.bytes.Bytes.from_vec(old_maxp.to_owned())
+    maxp_buf.put_u16_be(4u64, new_ng.to_u16())
+    tables.insert("maxp", std.bytes.Bytes.into_vec(move maxp_buf))
+
+    // Update OS/2 Sinhala Unicode bit (bit 73 -> ulUnicodeRange3 bit 9 at offset 50).
+    if font.tables.get_view("OS/2") is .Some(old_os2) {
+        if old_os2.len() >= 54u64 {
+            let os2_buf = std.bytes.Bytes.from_vec(old_os2.to_owned())
+            let r3 = sfnt_u32_be(os2_buf.view_of(), 50u64)?
+            os2_buf.put_u32_be(50u64, r3 | 0x00000200u32)
+            tables.insert("OS/2", std.bytes.Bytes.into_vec(move os2_buf))
+        }
+    }
+
+    // Rebuild Unicode cmap (PID=0 EID=3 Format 4 & PID=3 EID=1 Format 4).
+    let cp_to_gid: Map<u32, u16> = Map.new()
+    let cmap_keys = plan.cmap.keys_view()
+    for i in 0..cmap_keys.len() {
+        let cp = cmap_keys[i]
+        let gname = plan.cmap.lookup(cp) ?? ""
+        if plan.name_to_gid.lookup(gname) is .Some(gid) {
+            cp_to_gid.insert(cp, gid)
+        }
+    }
+    tables.insert("cmap", sfnt_build_cmap_format4(cp_to_gid))
+
+    // Rebuild post v2.0.
+    let .Some(old_post) = font.tables.get_view("post") else {
+        fail FontError { message: "missing post table" }
+    }
+    tables.insert("post", sfnt_build_post_v2(old_post.view_of(), plan.glyph_names.view_of()))
+
+    // Insert compiled GSUB if non-empty.
+    if gsub_table.len() > 0u64 {
+        let gv: Vec<u8> = Vec.with_capacity(gsub_table.len())
+        for i in 0..gsub_table.len() {
+            gv.push(gsub_table[i])
+        }
+        tables.insert("GSUB", gv)
+    }
+
+    sfnt_assemble(tables)?
+}
+
+priv fn woff2_known_tags() -> Vec<str> {
+    [
+        "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post",
+        "cvt ", "fpgm", "glyf", "loca", "prep", "CFF ", "VORG", "EBDT",
+        "EBLC", "gasp", "hdmx", "kern", "LTSH", "PCLT", "VDMX", "vhea",
+        "vmtx", "BASE", "GDEF", "GPOS", "GSUB", "EBSC", "JSTF", "MATH",
+        "CBDT", "CBLC", "COLR", "CPAL", "SVG ", "sbix", "acnt", "avar",
+        "bdat", "bloc", "bsln", "cvar", "fdsc", "feat", "fmtx", "fvar",
+        "gvar", "hsty", "just", "lcar", "mort", "morx", "opbd", "prop",
+        "trak", "Zapf", "Silf", "Glat", "Gloc", "Feat", "Sill",
+    ]
+}
+
+/// Encodes a u32 as WOFF2 UIntBase128.
+pub fn woff2_push_base128(mut out: std.bytes.Bytes, v: u32) {
+    if v == 0u32 {
+        out.push_byte(0u8)
+        return
+    }
+    let tmp: Vec<u8> = []
+    let cur = v
+    while cur > 0u32 {
+        tmp.push((cur & 0x7Fu32).to_u8())
+        cur = cur >> 7
+    }
+    let i = tmp.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = if i > 0u64 { tmp[i] | 0x80u8 } else { tmp[i] }
+        out.push_byte(b)
+    }
+}
+
+/// Decodes a WOFF2 UIntBase128 starting at `pos`, returning `(value, next_pos)`.
+pub fn woff2_read_base128(data: [u8], pos: u64) -> (u32, u64) fails { FontError } {
+    let accum: u64 = 0u64
+    let cur = pos
+    for i in 0..5u64 {
+        if cur >= data.len() {
+            fail FontError { message: "truncated WOFF2 UIntBase128" }
+        }
+        let b = data[cur].to_u64()
+        cur += 1u64
+        if i == 0u64 && b == 0x80u64 {
+            fail FontError { message: "invalid leading zero in WOFF2 UIntBase128" }
+        }
+        if (accum & 0xFE000000u64) != 0u64 {
+            fail FontError { message: "WOFF2 UIntBase128 overflow" }
+        }
+        accum = (accum << 7) | (b & 0x7Fu64)
+        if (b & 0x80u64) == 0u64 {
+            return (accum.to_u32(), cur)
+        }
+    }
+    fail FontError { message: "WOFF2 UIntBase128 exceeds 5 bytes" }
+}
+
+/// Encodes a static SFNT/TTF byte array into a valid WOFF2 font using untransformed
+/// table payloads (`transformVersion = 3` for `glyf`/`loca`, `0` for others) compressed with Brotli.
+pub fn woff2_encode(sfnt: [u8]) -> Vec<u8> fails { FontError } {
+    if sfnt.len() < 12u64 {
+        fail FontError { message: "cannot WOFF2-encode truncated SFNT" }
+    }
+    let flavor = sfnt_u32_be(sfnt, 0u64)?
+    let num_tables = sfnt_u16_be(sfnt, 4u64)?.to_u64()
+    if 12u64 + num_tables * 16u64 > sfnt.len() {
+        fail FontError { message: "SFNT directory extends past end of data" }
+    }
+    let known = woff2_known_tags()
+    let known_map: Map<str, u8> = Map.new()
+    for i in 0..known.len() {
+        known_map.insert(known[i].clone(), i.to_u8())
+    }
+
+    let tags: Vec<str> = []
+    let raw_tables: Map<str, Vec<u8>> = Map.new()
+    for i in 0..num_tables {
+        let rec = 12u64 + i * 16u64
+        let tag = sfnt_tag_at(sfnt, rec)?
+        let off = sfnt_u32_be(sfnt, rec + 8u64)?.to_u64()
+        let length = sfnt_u32_be(sfnt, rec + 12u64)?.to_u64()
+        if off + length > sfnt.len() {
+            fail FontError { message: "table '${tag}' extends past end of SFNT" }
+        }
+        let body: Vec<u8> = Vec.with_capacity(length)
+        for k in 0..length {
+            body.push(sfnt[off + k])
+        }
+        tags.push(tag.clone())
+        raw_tables.insert(tag, body)
+    }
+    tags.sort()
+
+    let total_sfnt_size: u64 = 12u64 + tags.len() * 16u64
+    let dir = std.bytes.Bytes.new()
+    let stream = std.bytes.Bytes.new()
+    for tag in tags {
+        let .Some(tbl) = raw_tables.get_view(tag) else {
+            fail FontError { message: "missing table '${tag}' during WOFF2 encode" }
+        }
+        let orig_len = tbl.len()
+        total_sfnt_size += sfnt_padded_len(orig_len)
+        let known_idx = known_map.lookup(tag) ?? 63u8
+        // Per WOFF2 spec: glyf/loca transformVersion = 3 (0xC0) means null (untransformed).
+        let xform_bits: u8 = if tag == "glyf" || tag == "loca" { 0xC0u8 } else { 0u8 }
+        dir.push_byte(xform_bits | known_idx)
+        if known_idx == 63u8 {
+            sfnt_push_tag(mut dir, tag)
+        }
+        woff2_push_base128(mut dir, orig_len.to_u32())
+        stream.push_bytes(tbl.view_of())
+    }
+
+    let compressed = brotli.compress_with(
+        stream.view_of(),
+        brotli.EncodeOptions { quality: 6u8, window_log: 22u8 },
+    ) catch {
+        _ => fail FontError { message: "Brotli compression failed during WOFF2 encode" },
+    }
+    let comp_len = compressed.len()
+    let raw_total = 48u64 + dir.len() + comp_len
+    let padded_total = sfnt_padded_len(raw_total)
+
+    let out = std.bytes.Bytes.with_capacity(padded_total)
+    out.push_u32_be(0x774F4632u32)
+    out.push_u32_be(flavor)
+    out.push_u32_be(padded_total.to_u32())
+    out.push_u16_be(tags.len().to_u16())
+    out.push_u16_be(0u16)
+    out.push_u32_be(total_sfnt_size.to_u32())
+    out.push_u32_be(comp_len.to_u32())
+    out.push_u16_be(1u16)
+    out.push_u16_be(0u16)
+    // metaOffset, metaLength, metaOrigLength, privOffset, privLength (all 0)
+    for _z in 0..5u64 {
+        out.push_u32_be(0u32)
+    }
+    out.push_bytes(dir.view_of())
+    out.push_bytes(compressed.view_of())
+    sfnt_pad4(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Returns true if `data` starts with the WOFF2 signature (`wOF2`).
+pub fn woff2_is_magic(data: [u8]) -> bool {
+    data.len() >= 4u64 &&
+    data[0] == 0x77u8 &&
+    data[1] == 0x4Fu8 &&
+    data[2] == 0x46u8 &&
+    data[3] == 0x32u8
+}
+
+/// Decodes a null-transformed WOFF2 font (such as produced by `woff2_encode`) back to SFNT/TTF.
+pub fn woff2_decode(data: [u8]) -> Vec<u8> fails { FontError } {
+    if data.len() < 48u64 || !woff2_is_magic(data) {
+        fail FontError { message: "not a valid WOFF2 font" }
+    }
+    let num_tables = sfnt_u16_be(data, 12u64)?.to_u64()
+    let total_sfnt_size = sfnt_u32_be(data, 16u64)?.to_u64()
+    let comp_len = sfnt_u32_be(data, 20u64)?.to_u64()
+    let known = woff2_known_tags()
+    let pos: u64 = 48u64
+    let dir_tags: Vec<str> = Vec.with_capacity(num_tables)
+    let dir_lens: Vec<u64> = Vec.with_capacity(num_tables)
+    let sum_lens: u64 = 0u64
+    for _i in 0..num_tables {
+        if pos >= data.len() {
+            fail FontError { message: "truncated WOFF2 table directory" }
+        }
+        let flags = data[pos]
+        pos += 1u64
+        let idx = (flags & 0x3Fu8).to_u64()
+        let xform = (flags >> 6) & 0x03u8
+        let tag = if idx == 63u64 {
+            let t = sfnt_tag_at(data, pos)?
+            pos += 4u64
+            t
+        } else if idx < known.len() {
+            known[idx].clone()
+        } else {
+            fail FontError { message: "invalid WOFF2 known table index ${idx}" }
+        }
+        let is_null_xform = if tag == "glyf" || tag == "loca" {
+            xform == 3u8
+        } else {
+            xform == 0u8
+        }
+        if !is_null_xform {
+            fail FontError { message: "WOFF2 table '${tag}' uses a transformed stream (unsupported by null decoder)" }
+        }
+        let (orig_len, next_pos) = woff2_read_base128(data, pos)?
+        pos = next_pos
+        dir_tags.push(tag)
+        dir_lens.push(orig_len.to_u64())
+        sum_lens += orig_len.to_u64()
+    }
+    if pos + comp_len > data.len() {
+        fail FontError { message: "WOFF2 compressed stream extends past end of file" }
+    }
+    let max_out = if sum_lens > total_sfnt_size { sum_lens } else { total_sfnt_size }
+    let raw = brotli.decompress(data[pos..(pos + comp_len)], max_out + 64u64) catch {
+        _ => fail FontError { message: "Brotli decompression failed during WOFF2 decode" },
+    }
+    if raw.len() < sum_lens {
+        fail FontError { message: "decompressed WOFF2 stream is shorter than table lengths" }
+    }
+    let tables: Map<str, Vec<u8>> = Map.new()
+    let cursor: u64 = 0u64
+    for i in 0..num_tables {
+        let length = dir_lens[i]
+        let body: Vec<u8> = Vec.with_capacity(length)
+        for k in 0..length {
+            body.push(raw[cursor + k])
+        }
+        tables.insert(dir_tags[i].clone(), body)
+        cursor += length
+    }
+    sfnt_assemble(tables)?
+}
