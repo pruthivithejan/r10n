@@ -1,0 +1,378 @@
+namespace r10n.automations.images
+
+const DEFAULT_MAX_WIDTH: u32 = 1920u32
+const DEFAULT_MAX_HEIGHT: u32 = 1080u32
+const BYTES_PER_MIB: f64 = 1048576.0
+
+priv fn file_ext_lower(name: str) -> str {
+    let ext = try {
+        std.path.extension_in(std.path.host_flavor(), name)?
+    } catch {
+        std.NotFound { .. } => "",
+    }
+    std.text.ascii_lower_str(ext)
+}
+
+priv fn file_stem(name: str) -> str {
+    let n = name.len()
+    let dot_idx = n
+    let found = false
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == 46u8 {
+            dot_idx = i
+            found = true
+        }
+    }
+    if found && dot_idx > 0 {
+        name[0..dot_idx].clone()
+    } else {
+        name.clone()
+    }
+}
+
+/// Returns true if the filename has a supported raster image extension (case-insensitive).
+pub fn is_supported_image(name: str) -> bool {
+    let ext = file_ext_lower(name)
+    match ext {
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tiff" | "webp" => true,
+        _ => false,
+    }
+}
+
+/// Calculates aspect-preserving dimensions fitting inside `max_w x max_h` without upscaling.
+pub fn calculate_dimensions(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if width == 0u32 || height == 0u32 || max_w == 0u32 || max_h == 0u32 {
+        return (width, height)
+    }
+    let wf = width.to_f64()
+    let hf = height.to_f64()
+    let wr = max_w.to_f64() / wf
+    let hr = max_h.to_f64() / hf
+    let scale = std.f64.min(std.f64.min(wr, hr), 1.0)
+    let nw = std.f64.round(wf * scale).to_u64()
+    let nh = std.f64.round(hf * scale).to_u64()
+    let out_w = if nw < 1u64 { 1u32 } else { nw.to_u32() }
+    let out_h = if nh < 1u64 { 1u32 } else { nh.to_u32() }
+    (out_w, out_h)
+}
+
+/// Generates the output WebP filename for a processed image.
+pub fn output_filename(index: u64, original_name: str, prefix: str, preserve_filenames: bool) -> str {
+    if preserve_filenames {
+        let stem = file_stem(original_name)
+        "${stem}.webp"
+    } else {
+        "${prefix}_${index}.webp"
+    }
+}
+
+priv fn image_error_msg(err: image.Error) -> str {
+    match err {
+        .Malformed => "malformed or unsupported image bytes",
+        .Unsupported => "unsupported image format",
+        .PixelLimit { w, h } => "image dimensions ${w}x${h} exceed decode limit",
+    }
+}
+
+priv fn run_cwebp_with_budget(
+    cwebp_path: str,
+    png_path: str,
+    out_path: str,
+    start_quality: u32,
+    max_bytes: u64,
+) -> Option<u32> needs { std.sys.Fs, std.sys.Process } {
+    let q = if start_quality < 10u32 { 10u32 } else if start_quality > 100u32 { 100u32 } else { start_quality }
+    loop (cur_q: u32 = q) {
+        let cmd = std.sys.command(cwebp_path)
+        cmd.args = ["-q", "$cur_q", "-m", "6", png_path.clone(), "-o", out_path.clone()]
+        let ok = try {
+            let _out = std.sys.Process.run(cmd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
+        if !ok {
+            return .None
+        }
+        let size = try {
+            std.sys.Fs.stat(out_path)?.len
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if size <= max_bytes || cur_q <= 10u32 {
+            return .Some(cur_q)
+        }
+        let next_q = if cur_q > 15u32 { cur_q - 5u32 } else { 10u32 }
+        continue(next_q)
+    }
+}
+
+priv fn process_one(
+    input_path: str,
+    output_path: str,
+    output_dir: str,
+    index: u64,
+    quality: u32,
+    max_bytes: u64,
+    cwebp_opt: Option<str>,
+) -> Result<(u64, u64, u32, u32, u32), str> needs { std.sys.Fs, std.sys.Process } {
+    let raw = try {
+        std.sys.Fs.read(input_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not read ${input_path}"),
+    }
+    let before_bytes = raw.len()
+
+    let decoded = try {
+        image.decode(raw.view_of(), image.Caps.default())?
+    } catch {
+        e => return .Err(image_error_msg(e)),
+    }
+
+    let flattened = try {
+        image.flatten_rgba(decoded, 0xffffffu32)?
+    } catch {
+        e => return .Err(image_error_msg(e)),
+    }
+
+    let (new_w, new_h) = calculate_dimensions(flattened.w, flattened.h, DEFAULT_MAX_WIDTH, DEFAULT_MAX_HEIGHT)
+    let final_img = if new_w != flattened.w || new_h != flattened.h {
+        try {
+            image.resize(flattened, new_w, new_h)?
+        } catch {
+            e => return .Err(image_error_msg(e)),
+        }
+    } else {
+        flattened
+    }
+
+    let used_quality: u32 = quality
+    let encoded_with_cwebp = false
+
+    if cwebp_opt is .Some(cwebp_path) {
+        let png_res: Result<Vec<u8>, str> = try {
+            Result.Ok(image.png_encode(final_img)?)
+        } catch {
+            e => Result.Err(image_error_msg(e)),
+        }
+        if png_res is .Ok(png_bytes) {
+            let tmp_png = std.path.join(output_dir, ".r10n-tmp-${index}.png")
+            let wrote = try {
+                std.sys.Fs.write(tmp_png, png_bytes)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if wrote {
+                if run_cwebp_with_budget(cwebp_path, tmp_png, output_path, quality, max_bytes) is .Some(q_used) {
+                    used_quality = q_used
+                    encoded_with_cwebp = true
+                }
+                let _rm = try {
+                    std.sys.Fs.remove(tmp_png)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        }
+    }
+
+    if !encoded_with_cwebp {
+        let webp_bytes = try {
+            image.webp_encode(final_img)?
+        } catch {
+            e => return .Err(image_error_msg(e)),
+        }
+        let wrote = try {
+            std.sys.Fs.write(output_path, webp_bytes)?
+            true
+        } catch {
+            std.sys.IoError { .. } => return .Err("could not write ${output_path}"),
+        }
+        let _w = wrote
+    }
+
+    let after_bytes = try {
+        std.sys.Fs.stat(output_path)?.len
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+
+    .Ok((before_bytes, after_bytes, new_w, new_h, used_quality))
+}
+
+priv fn format_mb(bytes: u64) -> str {
+    let mb = bytes.to_f64() / BYTES_PER_MIB
+    let hundredths = std.f64.round(mb * 100.0).to_u64()
+    let whole = hundredths / 100u64
+    let frac = hundredths % 100u64
+    if frac < 10u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn build_raw_json(
+    processed: u64,
+    skipped: u64,
+    failed: u64,
+    before_bytes: u64,
+    after_bytes: u64,
+    output_dir: str,
+    artifacts: Vec<str>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"processed\":")
+    out.push_u64(processed)
+    out.push_str(",\"skipped\":")
+    out.push_u64(skipped)
+    out.push_str(",\"failed\":")
+    out.push_u64(failed)
+    out.push_str(",\"total_bytes_before\":")
+    out.push_u64(before_bytes)
+    out.push_str(",\"total_bytes_after\":")
+    out.push_u64(after_bytes)
+    out.push_str(",\"output_directory\":")
+    std.json.push_str(mut out, output_dir)
+    out.push_str(",\"files\":[")
+    for i in 0..artifacts.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, artifacts[i])
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Optimizes and converts a directory of raster images to WebP.
+pub fn run(payload: Map<str, r10n.registry.FieldValue>) -> r10n.registry.AutomationResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, r10n.events.EventSink } fails { std.sys.IoError, r10n.registry.ValidationError } {
+    let input_dir = r10n.registry.get_str(payload, "input_directory", "").trim()
+    if input_dir.is_empty() {
+        fail r10n.registry.ValidationError { message: "input_directory is required" }
+    }
+    if !std.sys.Fs.exists(input_dir)? {
+        fail r10n.registry.ValidationError { message: "input directory does not exist: ${input_dir}" }
+    }
+    let output_dir = r10n.registry.get_str(payload, "output_directory", "r10n-output/images")
+    let quality_i = r10n.registry.get_int(payload, "quality", 85i64)
+    if quality_i < 1i64 || quality_i > 100i64 {
+        fail r10n.registry.ValidationError { message: "quality must be between 1 and 100" }
+    }
+    let quality = quality_i.to_u32()
+    let max_size_mb = r10n.registry.get_float(payload, "max_size_mb", 1.0)
+    if max_size_mb <= 0.0 {
+        fail r10n.registry.ValidationError { message: "max_size_mb must be greater than 0" }
+    }
+    let max_bytes = std.f64.round(max_size_mb * BYTES_PER_MIB).to_u64()
+    let prefix = r10n.registry.get_str(payload, "prefix", "img")
+    let preserve_filenames = r10n.registry.get_bool(payload, "preserve_filenames", true)
+
+    std.sys.Fs.make_dir_all(output_dir)?
+
+    let entries = std.sys.Fs.list(input_dir)?
+    let files: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .File && is_supported_image(entry.name) {
+            files.push(entry.name.clone())
+        }
+    }
+    files.sort_by { a, b =>
+        std.Ord.cmp(std.text.ascii_lower_str(a), std.text.ascii_lower_str(b))
+    }
+
+    let cwebp_opt = r10n.deps.find_tool("cwebp")
+    let total = files.len()
+    let processed: u64 = 0u64
+    let skipped: u64 = 0u64
+    let failed: u64 = 0u64
+    let before_total: u64 = 0u64
+    let after_total: u64 = 0u64
+    let artifacts: Vec<str> = []
+
+    if total == 0u64 {
+        r10n.events.EventSink.emit(.Progress {
+            current: 0u64,
+            total: 0u64,
+            has_total: true,
+            message: "No supported images found in ${input_dir}",
+            stage: "scan",
+        })
+    }
+
+    for i in 0..total {
+        let name = files[i]
+        let idx = i + 1u64
+        let in_path = std.path.join(input_dir, name)
+        let out_name = output_filename(idx, name, prefix, preserve_filenames)
+        let out_path = std.path.join(output_dir, out_name)
+
+        if std.sys.Fs.exists(out_path)? {
+            skipped += 1u64
+            r10n.events.EventSink.emit(.Progress {
+                current: idx,
+                total,
+                has_total: true,
+                message: "Skipped ${name} (output exists)",
+                stage: "optimize",
+            })
+            continue
+        }
+
+        match process_one(in_path, out_path, output_dir, idx, quality, max_bytes, cwebp_opt.clone()) {
+            .Ok((before_b, after_b, w, h, q_used)) => {
+                processed += 1u64
+                before_total += before_b
+                after_total += after_b
+                artifacts.push(out_path.clone())
+                r10n.events.EventSink.emit(.Artifact { path: out_path.clone() })
+                r10n.events.EventSink.emit(.Progress {
+                    current: idx,
+                    total,
+                    has_total: true,
+                    message: "Saved ${out_name} (${w}x${h}, q=${q_used})",
+                    stage: "optimize",
+                })
+            },
+            .Err(msg) => {
+                failed += 1u64
+                r10n.events.EventSink.emit(.Log { level: "error", message: "${name}: ${msg}" })
+                r10n.events.EventSink.emit(.Progress {
+                    current: idx,
+                    total,
+                    has_total: true,
+                    message: "Failed ${name}",
+                    stage: "optimize",
+                })
+            },
+        }
+    }
+
+    let summary: Vec<(str, str)> = [
+        ("Processed", "$processed"),
+        ("Skipped", "$skipped"),
+        ("Failed", "$failed"),
+        ("Size before", "${format_mb(before_total)} MB"),
+        ("Size after", "${format_mb(after_total)} MB"),
+        ("Output", output_dir.clone()),
+    ]
+    let status = if failed == 0u64 {
+        "ok"
+    } else if processed > 0u64 {
+        "partial"
+    } else {
+        "failed"
+    }
+    let raw_json = build_raw_json(processed, skipped, failed, before_total, after_total, output_dir, artifacts.clone())
+    r10n.registry.AutomationResult {
+        success: failed == 0u64,
+        status,
+        summary,
+        artifacts,
+        raw_json,
+    }
+}

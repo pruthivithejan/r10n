@@ -1,0 +1,98 @@
+namespace r10n.automations.images
+
+priv layer EmptyEnv: std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+priv fn make_synthetic_rgba_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> fails { image.Error } {
+    let count = w.to_u64() * h.to_u64() * 4u64
+    let pixels = Vec.with_capacity<u8>(count)
+    for _i in 0..(w.to_u64() * h.to_u64()) {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(a)
+    }
+    let img = image.Image { w, h, pixels }
+    image.png_encode(img)?
+}
+
+test "calculate_dimensions preserves aspect ratio and never upscales" {
+    assert(calculate_dimensions(800u32, 600u32, 1920u32, 1080u32) == (800u32, 600u32))
+    assert(calculate_dimensions(3840u32, 2160u32, 1920u32, 1080u32) == (1920u32, 1080u32))
+    assert(calculate_dimensions(2000u32, 2000u32, 1920u32, 1080u32) == (1080u32, 1080u32))
+    assert(calculate_dimensions(4000u32, 1000u32, 1920u32, 1080u32) == (1920u32, 480u32))
+}
+
+test "is_supported_image handles case-insensitive extensions" {
+    assert(is_supported_image("photo.JPG"))
+    assert(is_supported_image("banner.Png"))
+    assert(is_supported_image("anim.gif"))
+    assert(is_supported_image("scan.tiff"))
+    assert(is_supported_image("out.webp"))
+    assert(!is_supported_image("notes.txt"))
+    assert(!is_supported_image("archive.zip"))
+}
+
+test "output_filename respects preserve_filenames and prefix" {
+    assert(output_filename(1u64, "Hero Shot.PNG", "img", true) == "Hero Shot.webp")
+    assert(output_filename(2u64, "Hero Shot.PNG", "photo", false) == "photo_2.webp")
+}
+
+test "run resizes and encodes PNG to WebP using MemFs and pure-Blood fallback" {
+    let png_bytes = make_synthetic_rgba_png(200u32, 100u32, 20u8, 120u8, 220u8, 128u8)?
+    let (result, out_bytes) = provide {
+        std.sys.MemFs(),
+        EmptyEnv,
+        std.sys.Process.Test,
+        r10n.events.EventSink.Null,
+    } {
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.write("/in/Banner.PNG", png_bytes)?
+        let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        payload.insert("input_directory", .StrVal("/in"))
+        payload.insert("output_directory", .StrVal("/out"))
+        payload.insert("preserve_filenames", .BoolVal(false))
+        payload.insert("prefix", .StrVal("web"))
+        let result = run(payload)?
+        let out_bytes = std.sys.Fs.read("/out/web_1.webp")?
+        (result, out_bytes)
+    }
+    assert result.success
+    assert result.artifacts.len() == 1u64
+    assert result.artifacts[0] == "/out/web_1.webp"
+    // RIFF....WEBP header check
+    assert out_bytes.len() > 12u64
+    assert out_bytes[0] == 82u8 && out_bytes[1] == 73u8 && out_bytes[2] == 70u8 && out_bytes[3] == 70u8
+    assert out_bytes[8] == 87u8 && out_bytes[9] == 69u8 && out_bytes[10] == 66u8 && out_bytes[11] == 80u8
+    let decoded = image.decode(out_bytes.view_of(), image.Caps.default())?
+    assert decoded.w == 200u32 && decoded.h == 100u32
+}
+
+test "run downscales oversized PNG to fit within 1920x1080" {
+    let png_bytes = make_synthetic_rgba_png(2400u32, 1200u32, 200u8, 60u8, 60u8, 255u8)?
+    let decoded_out = provide {
+        std.sys.MemFs(),
+        EmptyEnv,
+        std.sys.Process.Test,
+        r10n.events.EventSink.Null,
+    } {
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.Fs.write("/in/wide.png", png_bytes)?
+        let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        payload.insert("input_directory", .StrVal("/in"))
+        payload.insert("output_directory", .StrVal("/out"))
+        payload.insert("preserve_filenames", .BoolVal(true))
+        let result = run(payload)?
+        assert result.success
+        let out_bytes = std.sys.Fs.read("/out/wide.webp")?
+        image.decode(out_bytes.view_of(), image.Caps.default())?
+    }
+    assert decoded_out.w == 1920u32
+    assert decoded_out.h == 960u32
+}
