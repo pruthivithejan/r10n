@@ -1,0 +1,216 @@
+namespace r10n.automations.contacts
+
+/// Normalizes and validates a Sri Lankan phone number to `+94XXXXXXXXX` format.
+///
+/// Handles comma-separated lists by returning the first valid entry.
+/// Strips all non-digit characters and leading `'0'`s before checking.
+pub fn clean_number(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    if trimmed.contains(",") {
+        let parts = trimmed.split(",")
+        for part in parts {
+            let p = part.trim()
+            if !p.is_empty() {
+                if clean_number(p) is .Some(cleaned) {
+                    return .Some(cleaned)
+                }
+            }
+        }
+        return .None
+    }
+
+    let digits = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if std.text.is_ascii_digit(b) {
+            digits.push_byte(b)
+        }
+    }
+    let digit_str = digits.to_str() catch { std.Malformed { .. } => return .None }
+
+    // Strip leading '0' characters.
+    let start: u64 = 0
+    while start < digit_str.len() && digit_str.byte(start) == 48u8 {
+        start += 1
+    }
+    let stripped = digit_str[start..digit_str.len()].clone()
+
+    let candidate = if stripped.starts_with("94") && stripped.len() == 11 {
+        "+$stripped"
+    } else {
+        "+94$stripped"
+    }
+
+    // Valid iff exact "+94" followed by 9 ASCII digits (total length 12).
+    if candidate.len() != 12 || !candidate.starts_with("+94") {
+        return .None
+    }
+    for i in 3..12 {
+        if !std.text.is_ascii_digit(candidate.byte(i)) {
+            return .None
+        }
+    }
+    .Some(candidate)
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => return,
+    }
+    if !parent.is_empty() && parent != "." {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+}
+
+priv fn build_summary_json(
+    total: u64,
+    valid: u64,
+    duplicates: u64,
+    invalid: u64,
+    output_file: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"total\":")
+    out.push_u64(total)
+    out.push_str(",\"valid\":")
+    out.push_u64(valid)
+    out.push_str(",\"duplicates\":")
+    out.push_u64(duplicates)
+    out.push_str(",\"invalid\":")
+    out.push_u64(invalid)
+    out.push_str(",\"output_file\":")
+    std.json.push_str(mut out, output_file)
+    out.push_byte(125u8)
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Generates a vCard 3.0 file from multi-line raw phone numbers text.
+pub fn generate_vcf(
+    raw_numbers: str,
+    output_file: str,
+    prefix: str,
+) -> r10n.registry.AutomationResult needs { std.sys.Fs, r10n.events.EventSink } fails { std.sys.IoError } {
+    let lines: Vec<str> = []
+    for raw_line in raw_numbers.trim().lines() {
+        let line = raw_line.trim()
+        if !line.is_empty() && !line.starts_with("#") {
+            lines.push(line)
+        }
+    }
+
+    let total_numbers = lines.len()
+    let seen: Set<str> = Set.new()
+    let unique: Vec<str> = []
+    let duplicate_count: u64 = 0
+    let invalid_count: u64 = 0
+
+    for i in 0..total_numbers {
+        let num = lines[i]
+        match clean_number(num) {
+            .Some(cleaned) => {
+                if seen.contains(cleaned) {
+                    duplicate_count += 1
+                } else {
+                    let _inserted = seen.insert(cleaned.clone())
+                    unique.push(cleaned)
+                }
+            },
+            .None => {
+                invalid_count += 1
+            },
+        }
+        r10n.events.EventSink.emit(.Progress {
+            current: i + 1,
+            total: total_numbers,
+            has_total: true,
+            message: "Cleaned ${i + 1}/$total_numbers numbers",
+            stage: "clean",
+        })
+    }
+
+    unique.sort()
+
+    ensure_parent_dir(output_file)?
+
+    let vcf = std.bytes.Bytes.new()
+    for idx in 0..unique.len() {
+        let number = unique[idx]
+        let contact_idx = idx + 1
+        vcf.push_str("BEGIN:VCARD\n")
+        vcf.push_str("VERSION:3.0\n")
+        vcf.push_str("FN:$prefix $contact_idx\n")
+        vcf.push_str("TEL;TYPE=CELL:$number\n")
+        vcf.push_str("END:VCARD\n")
+    }
+
+    std.sys.Fs.write(output_file, std.bytes.Bytes.into_vec(move vcf))?
+
+    r10n.events.EventSink.emit(.Artifact { path: output_file.clone() })
+
+    let valid_count = unique.len()
+    let summary: Vec<(str, str)> = [
+        ("total", "$total_numbers"),
+        ("valid", "$valid_count"),
+        ("duplicates", "$duplicate_count"),
+        ("invalid", "$invalid_count"),
+        ("output_file", output_file.clone()),
+    ]
+    let raw_json = build_summary_json(
+        total_numbers,
+        valid_count,
+        duplicate_count,
+        invalid_count,
+        output_file,
+    )
+
+    r10n.registry.AutomationResult {
+        success: true,
+        status: "succeeded",
+        summary,
+        artifacts: [output_file.clone()],
+        raw_json,
+    }
+}
+
+/// Generates a vCard 3.0 file from a text file containing one phone number per line.
+pub fn generate_vcf_from_file(
+    input_file: str,
+    output_file: str,
+    prefix: str,
+) -> r10n.registry.AutomationResult needs { std.sys.Fs, r10n.events.EventSink } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(input_file)? {
+        fail std.sys.IoError { kind: .NotFound, path: input_file.clone() }
+    }
+    let raw_numbers = try {
+        std.sys.Fs.read_text(input_file)?
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: input_file.clone() },
+    }
+    generate_vcf(raw_numbers, output_file, prefix)?
+}
+
+/// Executes the `contacts` automation from a validated payload.
+pub fn run(
+    payload: Map<str, r10n.registry.FieldValue>,
+) -> r10n.registry.AutomationResult needs { std.sys.Fs, r10n.events.EventSink } fails { std.sys.IoError, r10n.registry.ValidationError } {
+    let input_file = r10n.registry.get_str(payload, "input_file", "").trim()
+    if input_file.is_empty() {
+        fail r10n.registry.ValidationError { message: "input_file is required" }
+    }
+    let output_file = r10n.registry.get_str(payload, "output_file", "r10n-output/contacts.vcf").trim()
+    if output_file.is_empty() {
+        output_file = "r10n-output/contacts.vcf"
+    }
+    let prefix = r10n.registry.get_str(payload, "prefix", "Contact").trim()
+    if prefix.is_empty() {
+        fail r10n.registry.ValidationError { message: "prefix must not be empty" }
+    }
+    generate_vcf_from_file(input_file, output_file, prefix)?
+}

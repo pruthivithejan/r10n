@@ -1,0 +1,75 @@
+namespace r10n.automations.contacts
+
+test "clean_number valid variants" {
+    assert clean_number("0729553860") == .Some("+94729553860")
+    assert clean_number("729553860") == .Some("+94729553860")
+    assert clean_number("+94729553860") == .Some("+94729553860")
+    assert clean_number("94729553860") == .Some("+94729553860")
+    assert clean_number("0094 72 955 3860") == .Some("+94729553860")
+    assert clean_number("  (071) 513-2486  ") == .Some("+94715132486")
+    assert clean_number("000785952202") == .Some("+94785952202")
+}
+
+test "clean_number invalid variants" {
+    assert clean_number("") == .None
+    assert clean_number("   ") == .None
+    assert clean_number("abc") == .None
+    assert clean_number("07123") == .None
+    assert clean_number("071234567890") == .None
+    assert clean_number("9471234567") == .None
+    assert clean_number("947123456789") == .None
+}
+
+test "clean_number comma separated takes first valid" {
+    assert clean_number("bad, 0715132486, 0785952202") == .Some("+94715132486")
+    assert clean_number(" , , +94785952202") == .Some("+94785952202")
+    assert clean_number("123, abc, 456") == .None
+}
+
+test "generate_vcf dedups sorts and skips comments" {
+    provide { std.sys.MemFs, r10n.events.EventSink.Null } {
+        let raw = "\n# header comment\n0785952202\n\n  # indented comment\n0715132486\n+94 78 595 2202\ninvalid, 0729553860\nnot-a-number\n"
+        let res = generate_vcf(raw, "out/team/contacts.vcf", "Guest")?
+        assert res.success
+        assert res.status == "succeeded"
+        assert res.artifacts.len() == 1
+        assert res.artifacts[0] == "out/team/contacts.vcf"
+        assert res.raw_json.contains("\"total\":5")
+        assert res.raw_json.contains("\"valid\":3")
+        assert res.raw_json.contains("\"duplicates\":1")
+        assert res.raw_json.contains("\"invalid\":1")
+
+        let content = std.sys.Fs.read_text("out/team/contacts.vcf")?
+        let expected = "BEGIN:VCARD\nVERSION:3.0\nFN:Guest 1\nTEL;TYPE=CELL:+94715132486\nEND:VCARD\nBEGIN:VCARD\nVERSION:3.0\nFN:Guest 2\nTEL;TYPE=CELL:+94729553860\nEND:VCARD\nBEGIN:VCARD\nVERSION:3.0\nFN:Guest 3\nTEL;TYPE=CELL:+94785952202\nEND:VCARD\n"
+        assert content == expected
+    }
+}
+
+test "run from file via memfs" {
+    provide { std.sys.MemFs, r10n.events.EventSink.Null } {
+        std.sys.Fs.write("numbers.txt", std.bytes.of_str("0729553860\r\n0715132486\r\n"))?
+        let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        payload.insert("input_file", .StrVal("numbers.txt"))
+        payload.insert("output_file", .StrVal("cards/out.vcf"))
+        payload.insert("prefix", .StrVal("Lead"))
+        let res = run(payload)?
+        assert res.success
+        assert res.raw_json.contains("\"valid\":2")
+        assert std.sys.Fs.exists("cards/out.vcf")?
+    }
+}
+
+test "generate_vcf from missing file fails" {
+    provide { std.sys.MemFs, r10n.events.EventSink.Null } {
+        let failed = false
+        try {
+            let _res = generate_vcf_from_file("missing.txt", "out.vcf", "Contact")?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                assert kind == .NotFound
+                failed = true
+            },
+        }
+        assert failed
+    }
+}
