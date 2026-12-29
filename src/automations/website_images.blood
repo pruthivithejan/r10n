@@ -1,0 +1,924 @@
+namespace r10n.automations.website_images
+
+const DEFAULT_USER_AGENT: str = "r10n-website-images/1.0"
+const UNLIMITED_PAGE_CAP: u64 = 500u64
+
+/// Normalized URL extraction result for a single HTML document.
+pub struct ExtractedUrls {
+    pub image_urls: Vec<str>,
+    pub page_urls: Vec<str>,
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn is_tag_name_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 58u8
+}
+
+priv fn is_attr_name_byte(b: u8) -> bool {
+    is_tag_name_byte(b) || b == 95u8 || b == 46u8
+}
+
+priv fn is_fragment_ref(value: str) -> bool {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    trimmed.starts_with("#") || trimmed.starts_with("%23") || trimmed.starts_with("%23")
+}
+
+priv fn is_ignored_image_scheme(lower: str) -> bool {
+    lower.starts_with("data:") || lower.starts_with("blob:") || lower.starts_with("javascript:")
+}
+
+priv fn is_ignored_page_scheme(lower: str) -> bool {
+    lower.starts_with("mailto:") || lower.starts_with("tel:") || lower.starts_with("data:") || lower.starts_with("javascript:") || lower.starts_with("#")
+}
+
+priv fn strip_fragment(url: str) -> str {
+    try {
+        let idx = url.find("#")?
+        url[0..idx].clone()
+    } catch {
+        std.NotFound { .. } => url.clone(),
+    }
+}
+
+priv fn url_path_part(url: str) -> str {
+    let no_frag = strip_fragment(url)
+    let no_query = try {
+        let idx = no_frag.find("?")?
+        no_frag[0..idx].clone()
+    } catch {
+        std.NotFound { .. } => no_frag,
+    }
+    let after_scheme = try {
+        let idx = no_query.find("://")?
+        no_query[(idx + 3u64)..no_query.len()].clone()
+    } catch {
+        std.NotFound { .. } => return no_query,
+    }
+    try {
+        let slash = after_scheme.find("/")?
+        after_scheme[slash..after_scheme.len()].clone()
+    } catch {
+        std.NotFound { .. } => "/",
+    }
+}
+
+priv fn is_page_extension(path: str) -> bool {
+    let last_slash = 0u64
+    let has_slash = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            last_slash = i
+            has_slash = true
+        }
+    }
+    let leaf = if has_slash {
+        path[(last_slash + 1u64)..path.len()].clone()
+    } else {
+        path.clone()
+    }
+    if leaf.is_empty() {
+        return true
+    }
+    let dot_idx = leaf.len()
+    let has_dot = false
+    for i in 0..leaf.len() {
+        if leaf.byte(i) == 46u8 {
+            dot_idx = i
+            has_dot = true
+        }
+    }
+    if !has_dot {
+        return true
+    }
+    let ext = std.text.ascii_lower_str(leaf[dot_idx..leaf.len()].clone())
+    match ext {
+        "" | ".html" | ".htm" | ".php" | ".asp" | ".aspx" => true,
+        _ => false,
+    }
+}
+
+priv fn resolve_abs_url(base_url: http.Url, raw: str) -> Option<str> {
+    let unescaped = html.decode_entities(raw).trim()
+    if unescaped.is_empty() {
+        return .None
+    }
+    let resolved = try {
+        http.resolve_location(base_url, unescaped)?
+    } catch {
+        _ => return .None,
+    }
+    .Some(strip_fragment(http.url_text(resolved)))
+}
+
+priv fn parse_descriptor_score(desc: str) -> u64 {
+    let d = std.text.ascii_lower_str(desc.trim())
+    if d.len() < 2u64 {
+        return 0u64
+    }
+    let last = d.byte(d.len() - 1u64)
+    let num_part = d[0..(d.len() - 1u64)].clone()
+    if last == 119u8 {
+        // Width descriptor e.g. 1200w
+        let w = std.num.parse_u64(num_part) catch { _ => 0u64 }
+        return w * w
+    }
+    if last == 120u8 {
+        // Pixel density descriptor e.g. 2x
+        let s = std.num.parse_f64(num_part) catch { _ => 0.0 }
+        if s > 0.0 {
+            return std.f64.round(s * 1_000_000.0).to_u64()
+        }
+    }
+    0u64
+}
+
+priv fn collect_srcset_best(base_url: http.Url, srcset_raw: str, mut out: Vec<str>) {
+    let unescaped = html.decode_entities(srcset_raw)
+    let parts = unescaped.split(",")
+    let best_url = ""
+    let best_score: u64 = 0u64
+    let found_any = false
+    for part in parts {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        // Split on first whitespace into url + optional descriptor
+        let sp: u64 = trimmed.len()
+        for i in 0..trimmed.len() {
+            if is_ws(trimmed.byte(i)) {
+                sp = i
+                break
+            }
+        }
+        let candidate_raw = trimmed[0..sp].trim()
+        let desc = if sp < trimmed.len() {
+            trimmed[(sp + 1u64)..trimmed.len()].trim()
+        } else {
+            ""
+        }
+        let lower = std.text.ascii_lower_str(candidate_raw)
+        if candidate_raw.is_empty() || is_ignored_image_scheme(lower) || is_fragment_ref(candidate_raw) {
+            continue
+        }
+        if resolve_abs_url(base_url, candidate_raw) is .Some(abs) {
+            let score = parse_descriptor_score(desc)
+            if !found_any || score > best_score {
+                best_url = abs
+                best_score = score
+                found_any = true
+            }
+        }
+    }
+    if found_any {
+        out.push(best_url)
+    }
+}
+
+priv fn add_image_candidate(base_url: http.Url, raw: str, mut out: Vec<str>) {
+    let cleaned = html.decode_entities(raw).trim()
+    let lower = std.text.ascii_lower_str(cleaned)
+    if cleaned.is_empty() || is_ignored_image_scheme(lower) || is_fragment_ref(cleaned) {
+        return
+    }
+    if resolve_abs_url(base_url, cleaned) is .Some(abs) {
+        out.push(abs)
+    }
+}
+
+priv fn add_page_candidate(base_url: http.Url, root_url: http.Url, raw: str, mut out: Vec<str>) {
+    let cleaned = html.decode_entities(raw).trim()
+    let lower = std.text.ascii_lower_str(cleaned)
+    if cleaned.is_empty() || is_ignored_page_scheme(lower) {
+        return
+    }
+    let resolved = try {
+        http.resolve_location(base_url, cleaned)?
+    } catch {
+        _ => return,
+    }
+    if resolved.scheme != .Http && resolved.scheme != .Https {
+        return
+    }
+    if !http.same_origin(resolved, root_url) {
+        return
+    }
+    let path = url_path_part(resolved.target)
+    if !is_page_extension(path) {
+        return
+    }
+    out.push(strip_fragment(http.url_text(resolved)))
+}
+
+priv fn extract_css_urls(css: str, base_url: http.Url, mut out: Vec<str>) {
+    let lower = std.text.ascii_lower_str(css)
+    let n = lower.len()
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let pos = try {
+            lower.find_from("url(", i)?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        let start = pos + 4u64
+        let close = try {
+            lower.find_from(")", start)?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        let inside = css[start..close].trim()
+        let unquoted = if inside.len() >= 2u64 && ((inside.byte(0) == 39u8 && inside.byte(inside.len() - 1u64) == 39u8) || (inside.byte(0) == 34u8 && inside.byte(inside.len() - 1u64) == 34u8)) {
+            inside[1u64..(inside.len() - 1u64)].trim()
+        } else {
+            inside
+        }
+        add_image_candidate(base_url, unquoted, mut out)
+        i = close + 1u64
+    }
+}
+
+priv fn parse_tag_attrs(src: str, start: u64) -> (Map<str, str>, u64) {
+    let attrs: Map<str, str> = Map.new()
+    let n = src.len()
+    let i = start
+    while i < n {
+        while i < n && is_ws(src.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let b = src.byte(i)
+        if b == 62u8 {
+            return (attrs, i + 1u64)
+        }
+        if b == 47u8 {
+            i += 1u64
+            if i < n && src.byte(i) == 62u8 {
+                return (attrs, i + 1u64)
+            }
+            continue
+        }
+        let name_start = i
+        while i < n && is_attr_name_byte(src.byte(i)) {
+            i += 1u64
+        }
+        if i == name_start {
+            i += 1u64
+            continue
+        }
+        let attr_name = std.text.ascii_lower_str(src[name_start..i].clone())
+        while i < n && is_ws(src.byte(i)) {
+            i += 1u64
+        }
+        let attr_val = ""
+        if i < n && src.byte(i) == 61u8 {
+            i += 1u64
+            while i < n && is_ws(src.byte(i)) {
+                i += 1u64
+            }
+            if i < n {
+                let q = src.byte(i)
+                if q == 34u8 || q == 39u8 {
+                    i += 1u64
+                    let vstart = i
+                    while i < n && src.byte(i) != q {
+                        i += 1u64
+                    }
+                    attr_val = src[vstart..i].clone()
+                    if i < n {
+                        i += 1u64
+                    }
+                } else {
+                    let vstart = i
+                    while i < n && !is_ws(src.byte(i)) && src.byte(i) != 62u8 {
+                        i += 1u64
+                    }
+                    attr_val = src[vstart..i].clone()
+                }
+            }
+        }
+        attrs.insert(attr_name, attr_val)
+    }
+    (attrs, i)
+}
+
+priv fn dedup_keep_order(items: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for item in items {
+        if !seen.contains(item) {
+            seen.insert(item.clone())
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Extracts image URLs and same-origin page links from an HTML document.
+pub fn extract_urls(html_text: str, base_url_str: str, root_url_str: str) -> ExtractedUrls {
+    let base_url = try {
+        http.parse_url(base_url_str)?
+    } catch {
+        _ => return ExtractedUrls { image_urls: [], page_urls: [] },
+    }
+    let root_url = try {
+        http.parse_url(root_url_str)?
+    } catch {
+        _ => return ExtractedUrls { image_urls: [], page_urls: [] },
+    }
+
+    let raw_images: Vec<str> = []
+    let raw_pages: Vec<str> = []
+    let n = html_text.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let lt = try {
+            html_text.find_from("<", i)?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        // Skip HTML comments <!-- ... -->
+        if lt + 4u64 <= n && html_text[lt..(lt + 4u64)] == "<!--" {
+            let end_c = try {
+                html_text.find_from("-->", lt + 4u64)?
+            } catch {
+                std.NotFound { .. } => break,
+            }
+            i = end_c + 3u64
+            continue
+        }
+        // Skip closing tags and declarations
+        if lt + 1u64 >= n {
+            break
+        }
+        let next_b = html_text.byte(lt + 1u64)
+        if next_b == 47u8 || next_b == 33u8 || next_b == 63u8 {
+            let gt = try {
+                html_text.find_from(">", lt + 1u64)?
+            } catch {
+                std.NotFound { .. } => break,
+            }
+            i = gt + 1u64
+            continue
+        }
+        let name_start = lt + 1u64
+        let name_end = name_start
+        while name_end < n && is_tag_name_byte(html_text.byte(name_end)) {
+            name_end += 1u64
+        }
+        if name_end == name_start {
+            i = lt + 1u64
+            continue
+        }
+        let tag = std.text.ascii_lower_str(html_text[name_start..name_end].clone())
+        let (attrs, after_tag) = parse_tag_attrs(html_text, name_end)
+        i = after_tag
+
+        if tag == "img" {
+            let srcset_opt = attrs.lookup("srcset")
+            let src_opt = attrs.lookup("src")
+            if srcset_opt is .Some(srcset_val) {
+                if !srcset_val.trim().is_empty() {
+                    collect_srcset_best(base_url, srcset_val, mut raw_images)
+                } else if src_opt is .Some(src_val) {
+                    add_image_candidate(base_url, src_val, mut raw_images)
+                }
+            } else if src_opt is .Some(src_val) {
+                add_image_candidate(base_url, src_val, mut raw_images)
+            }
+            if attrs.lookup("data-src") is .Some(v) {
+                add_image_candidate(base_url, v, mut raw_images)
+            }
+            if attrs.lookup("data-original") is .Some(v) {
+                add_image_candidate(base_url, v, mut raw_images)
+            }
+            if attrs.lookup("data-lazy-src") is .Some(v) {
+                add_image_candidate(base_url, v, mut raw_images)
+            }
+        } else if tag == "source" {
+            if attrs.lookup("srcset") is .Some(srcset_val) {
+                collect_srcset_best(base_url, srcset_val, mut raw_images)
+            }
+        } else if tag == "meta" {
+            let prop = std.text.ascii_lower_str(attrs.lookup("property") ?? "")
+            let meta_name = std.text.ascii_lower_str(attrs.lookup("name") ?? "")
+            if prop == "og:image" || meta_name == "og:image" || prop == "og:image:url" {
+                if attrs.lookup("content") is .Some(content) {
+                    add_image_candidate(base_url, content, mut raw_images)
+                }
+            }
+        } else if tag == "link" {
+            let rel = std.text.ascii_lower_str(attrs.lookup("rel") ?? "")
+            if rel.contains("icon") {
+                if attrs.lookup("href") is .Some(href) {
+                    add_image_candidate(base_url, href, mut raw_images)
+                }
+            }
+        } else if tag == "a" {
+            if attrs.lookup("href") is .Some(href) {
+                add_page_candidate(base_url, root_url, href, mut raw_pages)
+            }
+        }
+
+        if attrs.lookup("style") is .Some(style_val) {
+            extract_css_urls(style_val, base_url, mut raw_images)
+        }
+
+        // Scan <style>...</style> body for CSS url(...) references
+        if tag == "style" {
+            let lower_rest = std.text.ascii_lower_str(html_text[i..n].clone())
+            let close_rel = try {
+                lower_rest.find("</style")?
+            } catch {
+                std.NotFound { .. } => lower_rest.len(),
+            }
+            let css_body = html_text[i..(i + close_rel)].clone()
+            extract_css_urls(css_body, base_url, mut raw_images)
+            i += close_rel
+        }
+    }
+
+    ExtractedUrls {
+        image_urls: dedup_keep_order(raw_images),
+        page_urls: dedup_keep_order(raw_pages),
+    }
+}
+
+priv fn sanitize_segment(segment: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_dash = false
+    for i in 0..segment.len() {
+        let b = segment.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 95u8 || b == 45u8
+        if ok {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && out.len() > 0u64 {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+    }
+    let raw = out.to_str() catch { std.Malformed { .. } => "" }
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end && (raw.byte(start) == 45u8 || raw.byte(start) == 46u8 || raw.byte(start) == 95u8) {
+        start += 1u64
+    }
+    while end > start && (raw.byte(end - 1u64) == 45u8 || raw.byte(end - 1u64) == 46u8 || raw.byte(end - 1u64) == 95u8) {
+        end -= 1u64
+    }
+    let cleaned = raw[start..end].clone()
+    if cleaned.is_empty() { "page" } else { cleaned }
+}
+
+priv fn strip_ext(seg: str) -> str {
+    let dot = seg.len()
+    let has_dot = false
+    for i in 0..seg.len() {
+        if seg.byte(i) == 46u8 {
+            dot = i
+            has_dot = true
+        }
+    }
+    if has_dot && dot > 0u64 {
+        seg[0..dot].clone()
+    } else {
+        seg.clone()
+    }
+}
+
+/// Resolves the per-page output directory beneath `base_dir`.
+pub fn page_output_directory(base_dir: str, page_url: str, root_url: str) -> str {
+    let root_path = url_path_part(root_url).trim()
+    let page_path = url_path_part(page_url).trim()
+    let clean_root = trim_slashes(root_path)
+    let clean_page = trim_slashes(page_path)
+    if clean_page.is_empty() || clean_page == "index.html" || clean_page == "index.htm" || clean_page == clean_root {
+        return base_dir.clone()
+    }
+    let out = base_dir.clone()
+    for seg in clean_page.split("/") {
+        if seg.is_empty() {
+            continue
+        }
+        let stem = strip_ext(seg)
+        out = std.path.join(out, sanitize_segment(stem))
+    }
+    out
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && s.byte(a) == 47u8 {
+        a += 1u64
+    }
+    while b > a && s.byte(b - 1u64) == 47u8 {
+        b -= 1u64
+    }
+    s[a..b].clone()
+}
+
+/// Generates a filesystem-safe filename like `001-hero.webp`.
+pub fn output_filename(image_url: str, index: u64, output_format: str) -> str {
+    let path = url_path_part(image_url)
+    let last_slash = 0u64
+    let has_slash = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            last_slash = i
+            has_slash = true
+        }
+    }
+    let leaf = if has_slash {
+        path[(last_slash + 1u64)..path.len()].clone()
+    } else {
+        path
+    }
+    let stem = strip_ext(leaf)
+    let safe = sanitize_segment(stem)
+    if safe == "page" && stem.is_empty() {
+        safe = "image-${index}"
+    }
+    let padded = if index < 10u64 {
+        "00${index}"
+    } else if index < 100u64 {
+        "0${index}"
+    } else {
+        "${index}"
+    }
+    let ext = if output_format == "jpeg" { "jpg" } else { output_format }
+    "${padded}-${safe}.${ext}"
+}
+
+priv fn normalize_format(fmt: str) -> str fails { r10n.registry.ValidationError } {
+    let lower = std.text.ascii_lower_str(fmt.trim())
+    let clean = if lower.starts_with(".") { lower[1..lower.len()].clone() } else { lower }
+    match clean {
+        "webp" => "webp",
+        "jpg" | "jpeg" => "jpg",
+        "png" => "png",
+        _ => fail r10n.registry.ValidationError {
+            message: "unsupported output_format '${fmt}'; expected webp, jpg, or png",
+        },
+    }
+}
+
+priv fn convert_and_write(
+    raw_bytes: [u8],
+    out_path: str,
+    page_dir: str,
+    index: u64,
+    out_fmt: str,
+    quality: u32,
+    cwebp_opt: Option<str>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let decoded = try {
+        image.decode(raw_bytes, image.Caps.default())?
+    } catch {
+        image.Error.Malformed => return .Err("malformed image data"),
+        image.Error.Unsupported => return .Err("unsupported image format"),
+        image.Error.PixelLimit { w, h } => return .Err("image ${w}x${h} exceeds pixel limit"),
+    }
+
+    if out_fmt == "jpg" {
+        let flat = try {
+            image.flatten_rgba(decoded, 0xffffffu32)?
+        } catch {
+            _ => return .Err("could not flatten alpha for jpeg"),
+        }
+        let jpg_bytes = try {
+            image.jpeg_encode_420(flat, quality)?
+        } catch {
+            _ => return .Err("jpeg encoding failed"),
+        }
+        try {
+            std.sys.Fs.write(out_path, jpg_bytes)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("could not write ${out_path}"),
+        }
+        return .Ok(())
+    }
+
+    if out_fmt == "png" {
+        let png_bytes = try {
+            image.png_encode(decoded)?
+        } catch {
+            _ => return .Err("png encoding failed"),
+        }
+        try {
+            std.sys.Fs.write(out_path, png_bytes)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("could not write ${out_path}"),
+        }
+        return .Ok(())
+    }
+
+    // webp output: prefer cwebp when available, otherwise pure-Blood image.webp_encode
+    if cwebp_opt is .Some(cwebp_path) {
+        let png_opt: Option<Vec<u8>> = try {
+            Option.Some(image.png_encode(decoded)?)
+        } catch {
+            _ => Option.None,
+        }
+        if png_opt is .Some(png_bytes) {
+            let tmp_png = std.path.join(page_dir, ".r10n-dl-${index}.png")
+            let wrote_tmp = try {
+                std.sys.Fs.write(tmp_png, png_bytes)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if wrote_tmp {
+                let cmd = std.sys.command(cwebp_path)
+                cmd.args = ["-q", "$quality", "-m", "6", tmp_png.clone(), "-o", out_path.clone()]
+                let ok = try {
+                    let _res = std.sys.Process.run(cmd)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.sys.Nonzero { .. } => false,
+                }
+                let _rm = try {
+                    std.sys.Fs.remove(tmp_png)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ok {
+                    return .Ok(())
+                }
+            }
+        }
+    }
+
+    let webp_bytes = try {
+        image.webp_encode(decoded)?
+    } catch {
+        _ => return .Err("webp encoding failed"),
+    }
+    try {
+        std.sys.Fs.write(out_path, webp_bytes)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not write ${out_path}"),
+    }
+    .Ok(())
+}
+
+priv fn make_request_options(timeout_secs: u64) -> http.RequestOptions {
+    let ms = timeout_secs * 1000u64
+    http.RequestOptions {
+        headers: [("User-Agent", DEFAULT_USER_AGENT)],
+        timeout: .Some(http.ClientTimeout {
+            connect_ms: ms,
+            headers_ms: ms,
+            total_ms: ms,
+            idle_ms: ms,
+        }),
+    }
+}
+
+priv fn build_raw_json(
+    url: str,
+    pages_scanned: u64,
+    found: u64,
+    downloaded: u64,
+    failed: u64,
+    output_dir: str,
+    out_fmt: str,
+    artifacts: Vec<str>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"url\":")
+    std.json.push_str(mut out, url)
+    out.push_str(",\"pages_scanned\":")
+    out.push_u64(pages_scanned)
+    out.push_str(",\"found\":")
+    out.push_u64(found)
+    out.push_str(",\"downloaded\":")
+    out.push_u64(downloaded)
+    out.push_str(",\"failed\":")
+    out.push_u64(failed)
+    out.push_str(",\"output_directory\":")
+    std.json.push_str(mut out, output_dir)
+    out.push_str(",\"format\":")
+    std.json.push_str(mut out, out_fmt)
+    out.push_str(",\"files\":[")
+    for i in 0..artifacts.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        std.json.push_str(mut out, artifacts[i])
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Crawls a website (same-origin BFS), extracts image URLs, converts and saves them per page.
+pub fn run(payload: Map<str, r10n.registry.FieldValue>) -> r10n.registry.AutomationResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, http.Client, r10n.events.EventSink } fails { std.sys.IoError, r10n.registry.ValidationError } {
+    let raw_url = r10n.registry.get_str(payload, "url", "").trim()
+    if raw_url.is_empty() {
+        fail r10n.registry.ValidationError { message: "url is required" }
+    }
+    let parsed_root = try {
+        http.parse_url(raw_url)?
+    } catch {
+        _ => fail r10n.registry.ValidationError {
+            message: "enter a valid website URL including http:// or https://: ${raw_url}",
+        },
+    }
+    if parsed_root.scheme != .Http && parsed_root.scheme != .Https {
+        fail r10n.registry.ValidationError {
+            message: "enter a valid website URL including http:// or https://: ${raw_url}",
+        }
+    }
+    let output_dir = r10n.registry.get_str(payload, "output_directory", "r10n-output/website-images")
+    let out_fmt = normalize_format(r10n.registry.get_str(payload, "output_format", "webp"))?
+    let quality_i = r10n.registry.get_int(payload, "quality", 85i64)
+    if quality_i < 1i64 || quality_i > 100i64 {
+        fail r10n.registry.ValidationError { message: "quality must be between 1 and 100" }
+    }
+    let quality = quality_i.to_u32()
+    let timeout_i = r10n.registry.get_int(payload, "timeout", 5i64)
+    if timeout_i < 1i64 {
+        fail r10n.registry.ValidationError { message: "timeout must be at least 1 second" }
+    }
+    let timeout_secs = timeout_i.to_u64()
+    let max_pages_i = r10n.registry.get_int(payload, "max_pages", 50i64)
+    if max_pages_i < 0i64 {
+        fail r10n.registry.ValidationError { message: "max_pages must be 0 or greater" }
+    }
+    let page_limit = if max_pages_i == 0i64 { UNLIMITED_PAGE_CAP } else { max_pages_i.to_u64() }
+
+    std.sys.Fs.make_dir_all(output_dir)?
+
+    let start_url = strip_fragment(http.url_text(parsed_root))
+    let queue: Vec<str> = [start_url.clone()]
+    let head: u64 = 0u64
+    let seen_pages: Set<str> = Set.new()
+    let queued_pages: Set<str> = Set.new()
+    queued_pages.insert(start_url.clone())
+
+    let cwebp_opt = r10n.deps.find_tool("cwebp")
+    let req_opts = make_request_options(timeout_secs)
+
+    let pages_scanned: u64 = 0u64
+    let found_total: u64 = 0u64
+    let downloaded: u64 = 0u64
+    let failed: u64 = 0u64
+    let artifacts: Vec<str> = []
+
+    while head < queue.len() && seen_pages.len() < page_limit {
+        let page_url = queue[head].clone()
+        head += 1u64
+        if seen_pages.contains(page_url) {
+            continue
+        }
+        seen_pages.insert(page_url.clone())
+
+        let page_dir = page_output_directory(output_dir, page_url, start_url)
+        std.sys.Fs.make_dir_all(page_dir)?
+
+        let resp_res: Result<http.ClientResponse, str> = try {
+            Result.Ok(http.Client.get(page_url, req_opts.clone())?)
+        } catch {
+            e => Result.Err(http.ClientError.describe(e)),
+        }
+        let html_body = match resp_res {
+            .Ok(resp) => {
+                if !resp.is_ok() {
+                    r10n.events.EventSink.emit(.Log {
+                        level: "warn",
+                        message: "Skipped ${page_url} (HTTP ${resp.status})",
+                    })
+                    continue
+                }
+                resp.text() catch {
+                    _ => {
+                        r10n.events.EventSink.emit(.Log {
+                            level: "warn",
+                            message: "Could not decode UTF-8 HTML from ${page_url}",
+                        })
+                        continue
+                    },
+                }
+            },
+            .Err(msg) => {
+                r10n.events.EventSink.emit(.Log {
+                    level: "warn",
+                    message: "Could not fetch ${page_url}: ${msg}",
+                })
+                continue
+            },
+        }
+
+        let extracted = extract_urls(html_body, page_url, start_url)
+        for next_page in extracted.page_urls {
+            if !seen_pages.contains(next_page) && !queued_pages.contains(next_page) {
+                queued_pages.insert(next_page.clone())
+                queue.push(next_page.clone())
+            }
+        }
+
+        pages_scanned += 1u64
+        found_total += extracted.image_urls.len()
+        r10n.events.EventSink.emit(.Progress {
+            current: pages_scanned,
+            total: 0u64,
+            has_total: false,
+            message: "Scanned ${page_url} (${extracted.image_urls.len()} images)",
+            stage: "crawl",
+        })
+
+        for i in 0..extracted.image_urls.len() {
+            let img_url = extracted.image_urls[i]
+            let idx = i + 1u64
+            let fname = output_filename(img_url, idx, out_fmt)
+            let out_path = std.path.join(page_dir, fname)
+
+            let img_resp: Result<http.ClientResponse, str> = try {
+                Result.Ok(http.Client.get(img_url, req_opts.clone())?)
+            } catch {
+                e => Result.Err(http.ClientError.describe(e)),
+            }
+            let ok = match img_resp {
+                .Ok(resp) => {
+                    if !resp.is_ok() {
+                        failed += 1u64
+                        r10n.events.EventSink.emit(.Log {
+                            level: "warn",
+                            message: "Image failed ${img_url} (HTTP ${resp.status})",
+                        })
+                        false
+                    } else {
+                        match convert_and_write(resp.bytes(), out_path, page_dir, idx, out_fmt, quality, cwebp_opt.clone()) {
+                            .Ok(()) => true,
+                            .Err(msg) => {
+                                failed += 1u64
+                                r10n.events.EventSink.emit(.Log {
+                                    level: "warn",
+                                    message: "Image convert failed ${img_url}: ${msg}",
+                                })
+                                false
+                            },
+                        }
+                    }
+                },
+                .Err(msg) => {
+                    failed += 1u64
+                    r10n.events.EventSink.emit(.Log {
+                        level: "warn",
+                        message: "Image fetch failed ${img_url}: ${msg}",
+                    })
+                    false
+                },
+            }
+            if ok {
+                downloaded += 1u64
+                artifacts.push(out_path.clone())
+                r10n.events.EventSink.emit(.Artifact { path: out_path.clone() })
+            }
+            r10n.events.EventSink.emit(.Progress {
+                current: idx,
+                total: extracted.image_urls.len(),
+                has_total: true,
+                message: "Processed image ${idx}/${extracted.image_urls.len()} on ${page_url}",
+                stage: "download",
+            })
+        }
+    }
+
+    let summary: Vec<(str, str)> = [
+        ("Pages scanned", "$pages_scanned"),
+        ("Images found", "$found_total"),
+        ("Downloaded", "$downloaded"),
+        ("Failed", "$failed"),
+        ("Format", out_fmt.clone()),
+        ("Output", output_dir.clone()),
+    ]
+    let status = if pages_scanned == 0u64 {
+        "failed"
+    } else if failed == 0u64 {
+        "ok"
+    } else if downloaded > 0u64 {
+        "partial"
+    } else {
+        "failed"
+    }
+    let raw_json = build_raw_json(start_url, pages_scanned, found_total, downloaded, failed, output_dir, out_fmt, artifacts.clone())
+    r10n.registry.AutomationResult {
+        success: pages_scanned > 0u64 && failed == 0u64,
+        status,
+        summary,
+        artifacts,
+        raw_json,
+    }
+}

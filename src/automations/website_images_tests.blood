@@ -1,0 +1,105 @@
+namespace r10n.automations.website_images
+
+priv layer EmptyEnv: std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+priv fn make_tiny_png(r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _i in 0..16u64 {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255u8)
+    }
+    image.png_encode(image.Image { w: 4u32, h: 4u32, pixels })?
+}
+
+test "extract_urls handles img, srcset, source, og:image, css url, entities and same-origin filtering" {
+    let page_html = """
+    <html>
+      <head>
+        <meta property="og:image" content="https://site.test/og/cover.png?a=1&amp;b=2" />
+        <style>.hero { background-image: url('/css/bg.png'); }</style>
+      </head>
+      <body>
+        <img src="/small.png" srcset="/med.png 400w, /large.png 1200w" />
+        <picture><source srcset="/pic-1x.png 1x, /pic-2x.png 2x" /></picture>
+        <img src="data:image/png;base64,AAA=" />
+        <img src="#clip0" />
+        <a href="/about.html">About</a>
+        <a href="https://other.example/skip.html">External</a>
+        <a href="mailto:test@example.com">Mail</a>
+        <a href="/files/doc.pdf">PDF</a>
+      </body>
+    </html>
+    """
+    let ex = extract_urls(page_html, "https://site.test/", "https://site.test/")
+    assert ex.image_urls.contains("https://site.test/og/cover.png?a=1&b=2")
+    assert ex.image_urls.contains("https://site.test/css/bg.png")
+    assert ex.image_urls.contains("https://site.test/large.png")
+    assert ex.image_urls.contains("https://site.test/pic-2x.png")
+    assert !ex.image_urls.contains("https://site.test/med.png")
+    assert !ex.image_urls.contains("https://site.test/pic-1x.png")
+    assert ex.page_urls.len() == 1u64
+    assert ex.page_urls[0] == "https://site.test/about.html"
+}
+
+test "page_output_directory mirrors subpage path" {
+    assert page_output_directory("/out", "https://site.test/", "https://site.test/") == "/out"
+    assert page_output_directory("/out", "https://site.test/about.html", "https://site.test/") == "/out/about"
+    assert page_output_directory("/out", "https://site.test/blog/post-1", "https://site.test/") == "/out/blog/post-1"
+}
+
+test "run crawls same-origin pages via http.Client.Stub and saves converted webp images" {
+    let hero_png = make_tiny_png(255u8, 0u8, 0u8)?
+    let team_png = make_tiny_png(0u8, 128u8, 255u8)?
+
+    let root_html = """
+    <html><body>
+      <img src="/assets/hero.png" />
+      <a href="/about">About</a>
+      <a href="https://external.example/page">External</a>
+    </body></html>
+    """
+    let about_html = """
+    <html><body>
+      <div style="background:url('/assets/team.png?v=1&amp;size=lg')"></div>
+    </body></html>
+    """
+
+    let headers = http.ClientHeaders.new()
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Get, .Url { url: "https://site.test/" }, 200u16, root_html))
+        .with_route(http.StubRoute.text(.Get, .Url { url: "https://site.test/about" }, 200u16, about_html))
+        .with_route(http.StubRoute.ok(.Get, .Url { url: "https://site.test/assets/hero.png" }, 200u16, headers.clone(), hero_png))
+        .with_route(http.StubRoute.ok(.Get, .Url { url: "https://site.test/assets/team.png?v=1&size=lg" }, 200u16, headers, team_png))
+
+    let (result, hero_exists, team_exists) = provide {
+        std.sys.MemFs(),
+        EmptyEnv,
+        std.sys.Process.Test,
+        http.Client.Stub(move cfg),
+        r10n.events.EventSink.Null,
+    } {
+        let payload: Map<str, r10n.registry.FieldValue> = Map.new()
+        payload.insert("url", .StrVal("https://site.test/"))
+        payload.insert("output_directory", .StrVal("/dl"))
+        payload.insert("output_format", .StrVal("webp"))
+        payload.insert("max_pages", .IntVal(10i64))
+        let result = run(payload)?
+        let h_ok = std.sys.Fs.exists("/dl/001-hero.webp")?
+        let t_ok = std.sys.Fs.exists("/dl/about/001-team.webp")?
+        (result, h_ok, t_ok)
+    }
+
+    assert result.success
+    assert hero_exists
+    assert team_exists
+    assert result.artifacts.len() == 2u64
+}
