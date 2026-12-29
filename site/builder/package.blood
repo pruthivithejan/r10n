@@ -1,0 +1,13 @@
+/// Pure-Blood static website and documentation generator for r10n (Tier 0/1, 0 B WASM).
+Package {
+    name: "r10n_site"
+    src: "."
+    entry: "r10n_site.main"
+    deps: [
+        Dep { name: "web", caps: [] }
+        Dep { name: "web_build", caps: [.Fs, .Stdio] }
+        Dep { name: "md", source: .Blood }
+    ]
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: [.Fs, .Env]
+}
