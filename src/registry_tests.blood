@@ -1,0 +1,139 @@
+namespace r10n.registry
+
+test "catalog contains all 7 automations in order" {
+    let autos = list_automations()
+    assert autos.len() == 7
+    assert autos[0].id == "images"
+    assert autos[1].id == "website-images"
+    assert autos[2].id == "video"
+    assert autos[3].id == "sinhala-font"
+    assert autos[4].id == "fill-pdfs"
+    assert autos[5].id == "email"
+    assert autos[6].id == "contacts"
+}
+
+test "validate_payload applies defaults and resolves output directory" {
+    let doc = r10n.settings.defaults()
+    doc.output_directory = "/my-out"
+    let .Some(meta) = find_automation("images") else { assert false; return }
+    let raw: Map<str, FieldValue> = Map.new()
+    raw.insert("input_directory", .StrVal("/photos"))
+    let validated = validate_payload(meta, raw, doc)?
+    assert get_str(validated, "input_directory", "") == "/photos"
+    assert get_str(validated, "output_directory", "") == "/my-out/images"
+    assert get_int(validated, "quality", 0) == 85
+    assert get_float(validated, "max_size_mb", 0.0) == 1.0
+    assert get_str(validated, "prefix", "") == "img"
+    assert get_bool(validated, "preserve_filenames", false)
+}
+
+test "validate_payload coerces jpeg to jpg for website-images" {
+    let doc = r10n.settings.defaults()
+    let .Some(meta) = find_automation("website-images") else { assert false; return }
+    let raw: Map<str, FieldValue> = Map.new()
+    raw.insert("url", .StrVal("https://example.com"))
+    raw.insert("output_format", .StrVal("jpeg"))
+    let validated = validate_payload(meta, raw, doc)?
+    assert get_str(validated, "output_format", "") == "jpg"
+}
+
+test "validate_payload rejects unknown fields and out-of-range values" {
+    let doc = r10n.settings.defaults()
+    let .Some(meta) = find_automation("images") else { assert false; return }
+
+    let bad_key: Map<str, FieldValue> = Map.new()
+    bad_key.insert("input_directory", .StrVal("/photos"))
+    bad_key.insert("nope", .StrVal("x"))
+    let r1 = try validate_payload(meta, bad_key, doc)
+    assert r1.is_err()
+
+    let bad_q: Map<str, FieldValue> = Map.new()
+    bad_q.insert("input_directory", .StrVal("/photos"))
+    bad_q.insert("quality", .IntVal(101))
+    let r2 = try validate_payload(meta, bad_q, doc)
+    assert r2.is_err()
+}
+
+test "validate_payload enforces paired_with on sinhala-font" {
+    let doc = r10n.settings.defaults()
+    let .Some(meta) = find_automation("sinhala-font") else { assert false; return }
+
+    let unpaired: Map<str, FieldValue> = Map.new()
+    unpaired.insert("input_file", .StrVal("/font.ttf"))
+    unpaired.insert("mapping_file", .StrVal("/map.json"))
+    let r1 = try validate_payload(meta, unpaired, doc)
+    assert r1.is_err()
+
+    let paired: Map<str, FieldValue> = Map.new()
+    paired.insert("input_file", .StrVal("/font.ttf"))
+    paired.insert("mapping_file", .StrVal("/map.json"))
+    paired.insert("features_file", .StrVal("/feat.fea"))
+    let validated = validate_payload(meta, paired, doc)?
+    assert get_str(validated, "features_file", "") == "/feat.fea"
+}
+
+test "profile_issue checks pdf template and smtp secrets" {
+    provide { std.sys.MemFs, r10n.secrets.SecretStore.Empty } {
+        let doc = r10n.settings.defaults()
+        assert profile_issue("fill-pdfs", "", doc).contains("r10n configure")
+        assert profile_issue("email", "", doc).contains("add-smtp-profile")
+
+        doc.smtp_profiles.insert("work", r10n.settings.SmtpProfile {
+            smtp_server: "smtp.example.com",
+            smtp_port: 587,
+            email: "a@example.com",
+        })
+        doc.active_smtp_profile = "work"
+        assert profile_issue("email", "", doc).contains("SMTP password missing")
+
+        let fields: Map<str, r10n.settings.PdfFieldConfig> = Map.new()
+        fields.insert("Name", r10n.settings.PdfFieldConfig { x: 10.0, y: 10.0, font_size: 12.0 })
+        doc.pdf_profiles.insert("cert", r10n.settings.PdfProfile {
+            template_pdf: "/t.pdf",
+            output_directory: "/o",
+            fields,
+        })
+        doc.active_pdf_profile = "cert"
+        assert profile_issue("fill-pdfs", "", doc).contains("template PDF is missing")
+
+        std.sys.Fs.write("/t.pdf", std.bytes.of_str("%PDF-1.4"))?
+        assert profile_issue("fill-pdfs", "", doc) == ""
+    }
+    let secrets_map: Map<str, str> = Map.new()
+    secrets_map.insert("work", "hunter2")
+    provide { std.sys.MemFs, r10n.secrets.SecretStore.Fixed(move secrets_map) } {
+        let doc = r10n.settings.defaults()
+        doc.smtp_profiles.insert("work", r10n.settings.SmtpProfile {
+            smtp_server: "smtp.example.com",
+            smtp_port: 587,
+            email: "a@example.com",
+        })
+        doc.active_smtp_profile = "work"
+        assert profile_issue("email", "", doc) == ""
+    }
+}
+
+test "catalog_json produces valid JSON containing all automations" {
+    let doc = r10n.settings.defaults()
+    let raw = catalog_json(doc)
+    let raw_bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(raw_bytes)
+    assert cur.u64_or("protocol", 0)? == 2
+    assert cur.str_or("version", "")? == r10n.version.VERSION
+    let arr = cur.field("automations")?
+    let count: u64 = 0
+    while arr.next_elem()? is .Some(_) {
+        count += 1
+    }
+    assert count == 7
+}
+
+test "format_grouped_catalog groups by category" {
+    let text = format_grouped_catalog()
+    assert text.contains("Design")
+    assert text.contains("Documents")
+    assert text.contains("Network")
+    assert text.contains("Utilities")
+    assert text.contains("website-images")
+    assert text.contains("contacts")
+}

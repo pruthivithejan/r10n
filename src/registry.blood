@@ -1,0 +1,1145 @@
+namespace r10n.registry
+
+/// Scalar type of an automation input field.
+@derive(Copy, Eq)
+pub enum FieldKind {
+    Str,
+    Int,
+    Float,
+    Bool,
+    Enum,
+}
+
+/// Interactive UI widget hint for an automation input field.
+@derive(Copy, Eq)
+pub enum WidgetKind {
+    Text,
+    File,
+    Directory,
+    Path,
+    SaveFile,
+    SaveDirectory,
+    SavePath,
+    Profile,
+}
+
+/// Metadata and constraints for a single automation input field.
+pub struct FieldSpec {
+    pub name: str,
+    pub title: str,
+    pub description: str,
+    pub kind: FieldKind,
+    pub widget: WidgetKind,
+    pub required: bool = false,
+    pub nullable: bool = false,
+    pub default_val: str = "",
+    pub has_default: bool = false,
+    pub enum_values: Vec<str> = [],
+    pub extensions: Vec<str> = [],
+    pub min_val: f64 = 0.0,
+    pub has_min: bool = false,
+    pub max_val: f64 = 0.0,
+    pub has_max: bool = false,
+    pub exclusive_min: f64 = 0.0,
+    pub has_exclusive_min: bool = false,
+    pub min_len: u64 = 0,
+    pub paired_with: str = "",
+    pub setup_note: str = "",
+    pub allow_missing_default: bool = false,
+}
+
+/// Metadata and input schema for one registered automation.
+pub struct AutomationMeta {
+    pub id: str,
+    pub title: str,
+    pub description: str,
+    pub category: str,
+    pub roles: Vec<str>,
+    pub confirmation: str = "",
+    pub setup_hint: str = "",
+    pub fields: Vec<FieldSpec>,
+}
+
+/// Typed runtime value for an automation input field.
+pub enum FieldValue {
+    StrVal(str),
+    IntVal(i64),
+    FloatVal(f64),
+    BoolVal(bool),
+    NullVal,
+}
+
+/// Uniform result returned by automation executors.
+pub struct AutomationResult {
+    pub success: bool,
+    pub status: str,
+    pub summary: Vec<(str, str)>,
+    pub artifacts: Vec<str>,
+    pub raw_json: str,
+}
+
+/// Input validation error returned by `parse_field_value` and `validate_payload`.
+@derive(std.Eq)
+pub struct ValidationError {
+    pub message: str,
+}
+
+impl std.Show for ValidationError {
+    fn show(e: ValidationError, mut out: str) {
+        out.push(e.message)
+    }
+}
+
+/// Reads a string value from `payload`, returning `fallback` if missing/null/other.
+pub fn get_str(payload: Map<str, FieldValue>, key: str, fallback: str) -> str {
+    match payload.lookup(key) {
+        .Some(.StrVal(s)) => s,
+        _ => fallback.clone(),
+    }
+}
+
+/// Reads an optional non-null string value from `payload`.
+pub fn get_opt_str(payload: Map<str, FieldValue>, key: str) -> Option<str> {
+    match payload.lookup(key) {
+        .Some(.StrVal(s)) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Reads an integer value from `payload`, returning `fallback` if missing/other.
+pub fn get_int(payload: Map<str, FieldValue>, key: str, fallback: i64) -> i64 {
+    match payload.lookup(key) {
+        .Some(.IntVal(n)) => n,
+        .Some(.FloatVal(f)) => f.to_i64(),
+        _ => fallback,
+    }
+}
+
+/// Reads a float value from `payload`, returning `fallback` if missing/other.
+pub fn get_float(payload: Map<str, FieldValue>, key: str, fallback: f64) -> f64 {
+    match payload.lookup(key) {
+        .Some(.FloatVal(f)) => f,
+        .Some(.IntVal(n)) => n.to_f64(),
+        _ => fallback,
+    }
+}
+
+/// Reads a boolean value from `payload`, returning `fallback` if missing/other.
+pub fn get_bool(payload: Map<str, FieldValue>, key: str, fallback: bool) -> bool {
+    match payload.lookup(key) {
+        .Some(.BoolVal(b)) => b,
+        _ => fallback,
+    }
+}
+
+/// Returns a display title from a snake_case field name (e.g. `input_directory` -> `Input Directory`).
+priv fn humanize_field(name: str) -> str {
+    let parts = name.split("_")
+    let out = ""
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.is_empty() {
+            continue
+        }
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        let first = std.text.ascii_upper_str(p[0..1].clone())
+        out.push(first)
+        if p.len() > 1 {
+            out.push(p[1..p.len()].clone())
+        }
+    }
+    out
+}
+
+priv fn make_images_meta() -> AutomationMeta {
+    AutomationMeta {
+        id: "images",
+        title: "Optimize images",
+        description: "Compress and convert batches of images to WebP.",
+        category: "Design",
+        roles: ["design", "media", "web"],
+        fields: [
+            FieldSpec {
+                name: "input_directory",
+                title: "Input Directory",
+                description: "Directory containing source images",
+                kind: .Str,
+                widget: .Directory,
+                required: true,
+                min_len: 1,
+            },
+            FieldSpec {
+                name: "output_directory",
+                title: "Output Directory",
+                description: "Directory for optimized WebP images",
+                kind: .Str,
+                widget: .SaveDirectory,
+                default_val: "r10n-output/images",
+                has_default: true,
+            },
+            FieldSpec {
+                name: "quality",
+                title: "Quality",
+                description: "WebP quality percentage",
+                kind: .Int,
+                widget: .Text,
+                default_val: "85",
+                has_default: true,
+                min_val: 1.0,
+                has_min: true,
+                max_val: 100.0,
+                has_max: true,
+            },
+            FieldSpec {
+                name: "max_size_mb",
+                title: "Max Size Mb",
+                description: "Maximum output size in megabytes",
+                kind: .Float,
+                widget: .Text,
+                default_val: "1.0",
+                has_default: true,
+                exclusive_min: 0.0,
+                has_exclusive_min: true,
+            },
+            FieldSpec {
+                name: "prefix",
+                title: "Prefix",
+                description: "Output filename prefix",
+                kind: .Str,
+                widget: .Text,
+                default_val: "img",
+                has_default: true,
+            },
+            FieldSpec {
+                name: "preserve_filenames",
+                title: "Preserve Filenames",
+                description: "Keep the original filenames",
+                kind: .Bool,
+                widget: .Text,
+                default_val: "true",
+                has_default: true,
+            },
+        ],
+    }
+}
+
+priv fn make_website_images_meta() -> AutomationMeta {
+    AutomationMeta {
+        id: "website-images",
+        title: "Download website images",
+        description: "Crawl a website and save converted image assets by page.",
+        category: "Design",
+        roles: ["design", "media", "web"],
+        fields: [
+            FieldSpec {
+                name: "url",
+                title: "Url",
+                description: "Website URL to crawl",
+                kind: .Str,
+                widget: .Text,
+                required: true,
+                min_len: 1,
+            },
+            FieldSpec {
+                name: "output_directory",
+                title: "Output Directory",
+                description: "Directory for downloaded images",
+                kind: .Str,
+                widget: .SaveDirectory,
+                default_val: "r10n-output/website-images",
+                has_default: true,
+            },
+            FieldSpec {
+                name: "output_format",
+                title: "Output Format",
+                description: "Converted image format",
+                kind: .Enum,
+                widget: .Text,
+                default_val: "webp",
+                has_default: true,
+                enum_values: ["webp", "jpg", "png"],
+            },
+            FieldSpec {
+                name: "quality",
+                title: "Quality",
+                description: "JPG/WebP quality percentage",
+                kind: .Int,
+                widget: .Text,
+                default_val: "85",
+                has_default: true,
+                min_val: 1.0,
+                has_min: true,
+                max_val: 100.0,
+                has_max: true,
+            },
+            FieldSpec {
+                name: "timeout",
+                title: "Timeout",
+                description: "Request timeout in seconds",
+                kind: .Int,
+                widget: .Text,
+                default_val: "5",
+                has_default: true,
+                min_val: 1.0,
+                has_min: true,
+            },
+            FieldSpec {
+                name: "max_pages",
+                title: "Max Pages",
+                description: "Maximum pages to crawl; 0 means unlimited",
+                kind: .Int,
+                widget: .Text,
+                default_val: "50",
+                has_default: true,
+                min_val: 0.0,
+                has_min: true,
+            },
+        ],
+    }
+}
+
+priv fn make_video_meta() -> AutomationMeta {
+    AutomationMeta {
+        id: "video",
+        title: "Create asset video",
+        description: "Turn images and PDF pages into a short MP4.",
+        category: "Design",
+        roles: ["design", "media", "social"],
+        fields: [
+            FieldSpec {
+                name: "input_directory",
+                title: "Input Directory",
+                description: "Folder containing images and PDFs",
+                kind: .Str,
+                widget: .Directory,
+                required: true,
+                min_len: 1,
+            },
+            FieldSpec {
+                name: "output_file",
+                title: "Output File",
+                description: "MP4 file to create",
+                kind: .Str,
+                widget: .SaveFile,
+                default_val: "r10n-output/video/asset-video.mp4",
+                has_default: true,
+            },
+            FieldSpec {
+                name: "order",
+                title: "Order",
+                description: "Optional order like 'cover.png;brand.pdf:1-3;logo.png'",
+                kind: .Str,
+                widget: .Text,
+                nullable: true,
+            },
+            FieldSpec {
+                name: "duration",
+                title: "Duration",
+                description: "Seconds each slide is visible",
+                kind: .Float,
+                widget: .Text,
+                default_val: "0.5",
+                has_default: true,
+                exclusive_min: 0.0,
+                has_exclusive_min: true,
+                max_val: 60.0,
+                has_max: true,
+            },
+            FieldSpec {
+                name: "fps",
+                title: "Fps",
+                description: "Video frame rate",
+                kind: .Int,
+                widget: .Text,
+                default_val: "30",
+                has_default: true,
+                min_val: 1.0,
+                has_min: true,
+                max_val: 60.0,
+                has_max: true,
+            },
+            FieldSpec {
+                name: "aspect",
+                title: "Aspect",
+                description: "Output aspect ratio",
+                kind: .Enum,
+                widget: .Text,
+                default_val: "16:9",
+                has_default: true,
+                enum_values: ["9:16", "1:1", "4:5", "16:9"],
+            },
+            FieldSpec {
+                name: "size",
+                title: "Size",
+                description: "Optional WIDTHxHEIGHT override, such as 1920x1080",
+                kind: .Str,
+                widget: .Text,
+                nullable: true,
+            },
+            FieldSpec {
+                name: "fit",
+                title: "Fit",
+                description: "Show the whole asset or crop it to fill the frame",
+                kind: .Enum,
+                widget: .Text,
+                default_val: "contain",
+                has_default: true,
+                enum_values: ["contain", "cover"],
+            },
+            FieldSpec {
+                name: "background",
+                title: "Background",
+                description: "Background color for contain mode",
+                kind: .Str,
+                widget: .Text,
+                default_val: "#ffffff",
+                has_default: true,
+            },
+            FieldSpec {
+                name: "fade",
+                title: "Fade",
+                description: "Crossfade seconds between slides",
+                kind: .Float,
+                widget: .Text,
+                default_val: "0.0",
+                has_default: true,
+                min_val: 0.0,
+                has_min: true,
+                max_val: 5.0,
+                has_max: true,
+            },
+            FieldSpec {
+                name: "crf",
+                title: "Crf",
+                description: "H.264 quality; lower is better",
+                kind: .Int,
+                widget: .Text,
+                default_val: "18",
+                has_default: true,
+                min_val: 0.0,
+                has_min: true,
+                max_val: 51.0,
+                has_max: true,
+            },
+            FieldSpec {
+                name: "recursive",
+                title: "Recursive",
+                description: "Include images and PDFs in subfolders",
+                kind: .Bool,
+                widget: .Text,
+                default_val: "false",
+                has_default: true,
+            },
+        ],
+    }
+}
+
+priv fn make_sinhala_font_meta() -> AutomationMeta {
+    AutomationMeta {
+        id: "sinhala-font",
+        title: "Convert legacy Sinhala fonts",
+        description: "Inspect legacy glyphs and build a Unicode TrueType font and WOFF2 webfont.",
+        category: "Design",
+        roles: ["design", "typography", "web"],
+        fields: [
+            FieldSpec {
+                name: "input_file",
+                title: "Input File",
+                description: "Legacy static TrueType font (.ttf)",
+                kind: .Str,
+                widget: .File,
+                required: true,
+                min_len: 1,
+                extensions: [".ttf"],
+            },
+            FieldSpec {
+                name: "mapping_file",
+                title: "Mapping File",
+                description: "Reviewed JSON mapping and shaping checks",
+                kind: .Str,
+                widget: .File,
+                nullable: true,
+                min_len: 1,
+                extensions: [".json"],
+                paired_with: "features_file",
+                setup_note: "Skip both conversion files to make a specimen and mapping template first.",
+            },
+            FieldSpec {
+                name: "features_file",
+                title: "Features File",
+                description: "OpenType feature source (.fea), supplied with the mapping",
+                kind: .Str,
+                widget: .File,
+                nullable: true,
+                min_len: 1,
+                extensions: [".fea"],
+                paired_with: "mapping_file",
+            },
+            FieldSpec {
+                name: "output_directory",
+                title: "Output Directory",
+                description: "Parent directory for the specimen or Unicode font artifacts",
+                kind: .Str,
+                widget: .SaveDirectory,
+                default_val: "r10n-output/sinhala-font",
+                has_default: true,
+                min_len: 1,
+            },
+        ],
+    }
+}
+
+priv fn make_fill_pdfs_meta() -> AutomationMeta {
+    AutomationMeta {
+        id: "fill-pdfs",
+        title: "Fill PDF templates",
+        description: "Generate personalized PDFs from structured recipient data.",
+        category: "Documents",
+        roles: ["documents", "operations", "events"],
+        fields: [
+            FieldSpec {
+                name: "recipients_file",
+                title: "Recipients File",
+                description: "CSV, XLSX, or TXT recipient data",
+                kind: .Str,
+                widget: .File,
+                required: true,
+                min_len: 1,
+                extensions: [".csv", ".xlsx", ".txt"],
+            },
+            FieldSpec {
+                name: "config_profile",
+                title: "PDF profile",
+                description: "Saved PDF template profile",
+                kind: .Str,
+                widget: .Profile,
+                default_val: "default",
+                has_default: true,
+                min_len: 1,
+                setup_note: "Create or update a profile with r10n configure.",
+            },
+        ],
+    }
+}
+
+priv fn make_email_meta() -> AutomationMeta {
+    AutomationMeta {
+        id: "email",
+        title: "Send personalized email",
+        description: "Send personalized messages with matching PDF attachments.",
+        category: "Network",
+        roles: ["network", "communication", "operations"],
+        confirmation: "This automation sends real email to every valid recipient.",
+        fields: [
+            FieldSpec {
+                name: "smtp_profile",
+                title: "SMTP profile",
+                description: "Saved system SMTP profile",
+                kind: .Str,
+                widget: .Profile,
+                default_val: "default",
+                has_default: true,
+                min_len: 1,
+                setup_note: "Create an SMTP profile with this command.\nr10n config add-smtp-profile <name>",
+            },
+            FieldSpec {
+                name: "recipients_file",
+                title: "Recipients File",
+                description: "CSV containing Name and Email columns",
+                kind: .Str,
+                widget: .File,
+                required: true,
+                min_len: 1,
+                extensions: [".csv"],
+            },
+            FieldSpec {
+                name: "body_file",
+                title: "Body File",
+                description: "Plain-text email body template",
+                kind: .Str,
+                widget: .File,
+                required: true,
+                min_len: 1,
+                extensions: [".txt"],
+            },
+            FieldSpec {
+                name: "attachments_directory",
+                title: "Attachments Directory",
+                description: "Directory containing PDF attachments. The default can be used without attachments.",
+                kind: .Str,
+                widget: .Directory,
+                default_val: "r10n-output/fill-pdfs",
+                has_default: true,
+                allow_missing_default: true,
+            },
+        ],
+    }
+}
+
+priv fn make_contacts_meta() -> AutomationMeta {
+    AutomationMeta {
+        id: "contacts",
+        title: "Generate contacts",
+        description: "Create a VCF contact list from phone numbers.",
+        category: "Utilities",
+        roles: ["utilities", "people", "operations"],
+        fields: [
+            FieldSpec {
+                name: "input_file",
+                title: "Input File",
+                description: "Text file containing one phone number per line",
+                kind: .Str,
+                widget: .File,
+                required: true,
+                min_len: 1,
+                extensions: [".txt"],
+            },
+            FieldSpec {
+                name: "output_file",
+                title: "Output File",
+                description: "VCF file to create",
+                kind: .Str,
+                widget: .SaveFile,
+                default_val: "r10n-output/contacts.vcf",
+                has_default: true,
+            },
+            FieldSpec {
+                name: "prefix",
+                title: "Prefix",
+                description: "Contact name prefix",
+                kind: .Str,
+                widget: .Text,
+                default_val: "Contact",
+                has_default: true,
+                min_len: 1,
+            },
+        ],
+    }
+}
+
+/// Returns all 7 registered automations in display order.
+pub fn list_automations() -> Vec<AutomationMeta> {
+    [
+        make_images_meta(),
+        make_website_images_meta(),
+        make_video_meta(),
+        make_sinhala_font_meta(),
+        make_fill_pdfs_meta(),
+        make_email_meta(),
+        make_contacts_meta(),
+    ]
+}
+
+/// Finds an automation specification by stable identifier.
+pub fn find_automation(id: str) -> Option<AutomationMeta> {
+    match id {
+        "images" => .Some(make_images_meta()),
+        "website-images" => .Some(make_website_images_meta()),
+        "video" => .Some(make_video_meta()),
+        "sinhala-font" => .Some(make_sinhala_font_meta()),
+        "fill-pdfs" => .Some(make_fill_pdfs_meta()),
+        "email" => .Some(make_email_meta()),
+        "contacts" => .Some(make_contacts_meta()),
+        _ => .None,
+    }
+}
+
+/// Finds a `FieldSpec` by name inside `meta`.
+pub fn find_field(meta: AutomationMeta, name: str) -> Option<FieldSpec> {
+    for f in meta.fields {
+        if f.name == name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+/// Parses a raw string (e.g. from CLI flags or form input) into a typed `FieldValue`.
+pub fn parse_field_value(spec: FieldSpec, raw: str) -> FieldValue fails { ValidationError } {
+    if spec.nullable && raw.is_empty() {
+        return .NullVal
+    }
+    match spec.kind {
+        .Str => .StrVal(raw.clone()),
+        .Enum => {
+            if spec.enum_values.len() > 0 && !spec.enum_values.contains(raw) {
+                let choices = std.text.join(spec.enum_values, ", ")
+                fail ValidationError {
+                    message: "${spec.name}: must be one of ${choices}",
+                }
+            }
+            .StrVal(raw.clone())
+        },
+        .Int => {
+            let trimmed = raw.trim()
+            let n = try {
+                std.num.parse_i64(trimmed)?
+            } catch {
+                std.Malformed { .. } => fail ValidationError { message: "${spec.name}: expected integer" },
+                std.Overflow { .. } => fail ValidationError { message: "${spec.name}: integer out of range" },
+            }
+            .IntVal(n)
+        },
+        .Float => {
+            let trimmed = raw.trim()
+            let f = try {
+                std.num.parse_f64(trimmed)?
+            } catch {
+                std.Malformed { .. } => fail ValidationError { message: "${spec.name}: expected number" },
+            }
+            .FloatVal(f)
+        },
+        .Bool => {
+            let lower = std.text.ascii_lower_str(raw.trim())
+            match lower {
+                "true" | "1" | "yes" | "y" | "on" => .BoolVal(true),
+                "false" | "0" | "no" | "n" | "off" => .BoolVal(false),
+                _ => fail ValidationError { message: "${spec.name}: expected true or false" },
+            }
+        },
+    }
+}
+
+priv fn is_output_path_field(name: str) -> bool {
+    name == "output_directory" || name == "report_file" || name == "output_path" || name == "output_file"
+}
+
+priv fn resolve_default_output(default_val: str, doc: r10n.settings.Document) -> str {
+    if !default_val.starts_with("r10n-output/") {
+        return default_val.clone()
+    }
+    let root = doc.output_directory.trim()
+    if root.is_empty() {
+        return default_val.clone()
+    }
+    let rel = default_val["r10n-output/".len()..default_val.len()].clone()
+    std.path.join(root, rel)
+}
+
+priv fn check_numeric_bounds(spec: FieldSpec, num: f64) fails { ValidationError } {
+    if spec.has_exclusive_min && num <= spec.exclusive_min {
+        fail ValidationError {
+            message: "${spec.name}: must be greater than ${spec.exclusive_min}",
+        }
+    }
+    if spec.has_min && num < spec.min_val {
+        fail ValidationError {
+            message: "${spec.name}: must be at least ${spec.min_val}",
+        }
+    }
+    if spec.has_max && num > spec.max_val {
+        fail ValidationError {
+            message: "${spec.name}: must be at most ${spec.max_val}",
+        }
+    }
+}
+
+priv fn field_is_present(validated: Map<str, FieldValue>, key: str) -> bool {
+    match validated.lookup(key) {
+        .Some(.NullVal) | .None => false,
+        .Some(.StrVal(s)) => !s.is_empty(),
+        .Some(_) => true,
+    }
+}
+
+/// Validates and normalizes a raw payload against `meta` and user `doc` settings.
+pub fn validate_payload(
+    meta: AutomationMeta,
+    raw: Map<str, FieldValue>,
+    doc: r10n.settings.Document,
+) -> Map<str, FieldValue> fails { ValidationError } {
+    // Reject unknown fields.
+    raw.for_each { k, _v =>
+        if find_field(meta, k) is .None {
+            fail ValidationError { message: "unknown input field: ${k}" }
+        }
+    }
+
+    let out: Map<str, FieldValue> = Map.new()
+
+    for spec in meta.fields {
+        let maybe_val = raw.lookup(spec.name)
+        let val = match maybe_val {
+            .Some(v) => v,
+            .None => {
+                if spec.required {
+                    fail ValidationError {
+                        message: "missing required input ${spec.name}; run the bare command for a guided form",
+                    }
+                }
+                if spec.has_default {
+                    let def_str = if is_output_path_field(spec.name) {
+                        resolve_default_output(spec.default_val, doc)
+                    } else if meta.id == "email" && spec.name == "smtp_profile" && !doc.active_smtp_profile.is_empty() {
+                        doc.active_smtp_profile.clone()
+                    } else if meta.id == "fill-pdfs" && spec.name == "config_profile" && !doc.active_pdf_profile.is_empty() {
+                        doc.active_pdf_profile.clone()
+                    } else {
+                        spec.default_val.clone()
+                    }
+                    parse_field_value(spec, def_str)?
+                } else {
+                    FieldValue.NullVal
+                }
+            },
+        }
+
+        // Normalize alias "jpeg" -> "jpg" for website-images output_format.
+        if meta.id == "website-images" && spec.name == "output_format" {
+            if val is .StrVal(s) {
+                if s == "jpeg" {
+                    val = .StrVal("jpg")
+                }
+            }
+        }
+
+        // Resolve default `r10n-output/...` strings explicitly passed when user set output_directory.
+        if is_output_path_field(spec.name) && spec.has_default {
+            if val is .StrVal(s) {
+                if s == spec.default_val {
+                    let resolved = resolve_default_output(spec.default_val, doc)
+                    val = .StrVal(resolved)
+                }
+            }
+        }
+
+        // Enforce type & constraints.
+        match val {
+            .NullVal => {
+                if !spec.nullable {
+                    if spec.required {
+                        fail ValidationError { message: "${spec.name}: value is required" }
+                    }
+                    fail ValidationError { message: "${spec.name}: cannot be null" }
+                }
+            },
+            .StrVal(s) => {
+                if spec.kind != .Str && spec.kind != .Enum {
+                    fail ValidationError { message: "${spec.name}: unexpected string value" }
+                }
+                if spec.min_len > 0 && s.len() < spec.min_len {
+                    fail ValidationError { message: "${spec.name}: must not be empty" }
+                }
+                if spec.kind == .Enum && spec.enum_values.len() > 0 && !spec.enum_values.contains(s) {
+                    let choices = std.text.join(spec.enum_values, ", ")
+                    fail ValidationError { message: "${spec.name}: must be one of ${choices}" }
+                }
+            },
+            .IntVal(n) => {
+                match spec.kind {
+                    .Int => check_numeric_bounds(spec, n.to_f64())?,
+                    .Float => check_numeric_bounds(spec, n.to_f64())?,
+                    _ => fail ValidationError { message: "${spec.name}: unexpected integer value" },
+                }
+            },
+            .FloatVal(f) => {
+                match spec.kind {
+                    .Float => check_numeric_bounds(spec, f)?,
+                    _ => fail ValidationError { message: "${spec.name}: unexpected floating-point value" },
+                }
+            },
+            .BoolVal(_) => {
+                if spec.kind != .Bool {
+                    fail ValidationError { message: "${spec.name}: unexpected boolean value" }
+                }
+            },
+        }
+        out.insert(spec.name.clone(), val)
+    }
+
+    // Enforce paired_with constraints (e.g. mapping_file <-> features_file in sinhala-font).
+    for spec in meta.fields {
+        if !spec.paired_with.is_empty() {
+            let self_present = field_is_present(out, spec.name)
+            let pair_present = field_is_present(out, spec.paired_with)
+            if self_present && !pair_present {
+                fail ValidationError {
+                    message: "${spec.name} requires ${spec.paired_with} to also be provided",
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Checks whether the selected profile for `fill-pdfs` or `email` is ready.
+/// Returns an empty string when ready, or an actionable setup message otherwise.
+pub fn profile_issue(
+    automation_id: str,
+    requested: str,
+    doc: r10n.settings.Document,
+) -> str needs { std.sys.Fs, r10n.secrets.SecretStore } {
+    if automation_id == "fill-pdfs" {
+        let name = r10n.settings.resolve_profile_name(requested, doc.active_pdf_profile)
+        match doc.pdf_profiles.get_view(name) {
+            .None => return "Create a PDF template profile with r10n configure.",
+            .Some(profile) => {
+                let is_file = try {
+                    let st = std.sys.Fs.stat(profile.template_pdf)?
+                    st.kind == .File
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !is_file {
+                    return "The profile's template PDF is missing.\nr10n configure --name ${name}"
+                }
+            },
+        }
+    } else if automation_id == "email" {
+        let name = r10n.settings.resolve_profile_name(requested, doc.active_smtp_profile)
+        if !doc.smtp_profiles.contains(name) {
+            return "Create an SMTP profile with r10n config add-smtp-profile <name>."
+        }
+        if r10n.secrets.SecretStore.get(name) is .None {
+            return "SMTP password missing.\nr10n config set-secret ${name}"
+        }
+    }
+    ""
+}
+
+priv fn push_f64_json(mut out: std.bytes.Bytes, x: f64) {
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    out.push_str(s)
+}
+
+priv fn widget_to_str(w: WidgetKind) -> str {
+    match w {
+        .Text => "text",
+        .File => "file",
+        .Directory => "directory",
+        .Path => "path",
+        .SaveFile => "save_file",
+        .SaveDirectory => "save_directory",
+        .SavePath => "save_path",
+        .Profile => "profile",
+    }
+}
+
+priv fn field_schema_to_json(
+    meta_id: str,
+    spec: FieldSpec,
+    doc: r10n.settings.Document,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("{\"title\":")
+    std.json.push_str(mut out, spec.title)
+    out.push_str(",\"description\":")
+    std.json.push_str(mut out, spec.description)
+    out.push_str(",\"type\":")
+    let json_type = match spec.kind {
+        .Str | .Enum => "string",
+        .Int => "integer",
+        .Float => "number",
+        .Bool => "boolean",
+    }
+    std.json.push_str(mut out, json_type)
+    if spec.nullable {
+        out.push_str(",\"nullable\":true")
+    }
+    if spec.widget != .Text {
+        out.push_str(",\"ui:widget\":")
+        std.json.push_str(mut out, widget_to_str(spec.widget))
+    }
+    if spec.extensions.len() > 0 {
+        out.push_str(",\"ui:extensions\":[")
+        for i in 0..spec.extensions.len() {
+            if i > 0 { out.push_byte(44u8) }
+            std.json.push_str(mut out, spec.extensions[i])
+        }
+        out.push_byte(93u8)
+    }
+    if !spec.paired_with.is_empty() {
+        out.push_str(",\"ui:paired_with\":")
+        std.json.push_str(mut out, spec.paired_with)
+    }
+    if !spec.setup_note.is_empty() {
+        out.push_str(",\"ui:setup\":")
+        std.json.push_str(mut out, spec.setup_note)
+    }
+    if spec.allow_missing_default {
+        out.push_str(",\"ui:allow_missing_default\":true")
+    }
+
+    // Dynamic profile enums from settings.
+    let profile_names: Vec<str> = []
+    if meta_id == "email" && spec.name == "smtp_profile" {
+        doc.smtp_profiles.for_each { k, _v => profile_names.push(k.clone()) }
+        profile_names.sort()
+    } else if meta_id == "fill-pdfs" && spec.name == "config_profile" {
+        doc.pdf_profiles.for_each { k, _v => profile_names.push(k.clone()) }
+        profile_names.sort()
+    }
+
+    if profile_names.len() > 0 {
+        out.push_str(",\"enum\":[")
+        for i in 0..profile_names.len() {
+            if i > 0 { out.push_byte(44u8) }
+            std.json.push_str(mut out, profile_names[i])
+        }
+        out.push_byte(93u8)
+    } else if spec.enum_values.len() > 0 {
+        out.push_str(",\"enum\":[")
+        for i in 0..spec.enum_values.len() {
+            if i > 0 { out.push_byte(44u8) }
+            std.json.push_str(mut out, spec.enum_values[i])
+        }
+        out.push_byte(93u8)
+    }
+
+    if spec.has_min {
+        out.push_str(",\"minimum\":")
+        push_f64_json(mut out, spec.min_val)
+    }
+    if spec.has_exclusive_min {
+        out.push_str(",\"exclusiveMinimum\":")
+        push_f64_json(mut out, spec.exclusive_min)
+    }
+    if spec.has_max {
+        out.push_str(",\"maximum\":")
+        push_f64_json(mut out, spec.max_val)
+    }
+    if spec.min_len > 0 {
+        out.push_str(",\"minLength\":")
+        out.push_u64(spec.min_len)
+    }
+
+    if spec.has_default {
+        out.push_str(",\"default\":")
+        match spec.kind {
+            .Str | .Enum => {
+                let d = if is_output_path_field(spec.name) {
+                    resolve_default_output(spec.default_val, doc)
+                } else if meta_id == "email" && spec.name == "smtp_profile" && profile_names.len() > 0 {
+                    if !doc.active_smtp_profile.is_empty() && profile_names.contains(doc.active_smtp_profile) {
+                        doc.active_smtp_profile.clone()
+                    } else {
+                        profile_names[0].clone()
+                    }
+                } else if meta_id == "fill-pdfs" && spec.name == "config_profile" && profile_names.len() > 0 {
+                    if !doc.active_pdf_profile.is_empty() && profile_names.contains(doc.active_pdf_profile) {
+                        doc.active_pdf_profile.clone()
+                    } else {
+                        profile_names[0].clone()
+                    }
+                } else {
+                    spec.default_val.clone()
+                }
+                std.json.push_str(mut out, d)
+            },
+            .Int | .Float => out.push_str(spec.default_val),
+            .Bool => out.push_str(spec.default_val),
+        }
+    }
+    out.push_byte(125u8)
+}
+
+/// Emits the protocol v2 catalog JSON matching `old/src/r10n_backend/__main__.py`.
+pub fn catalog_json(doc: r10n.settings.Document) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"protocol\":")
+    out.push_u64(r10n.version.PROTOCOL_VERSION)
+    out.push_str(",\"version\":")
+    std.json.push_str(mut out, r10n.version.VERSION)
+    out.push_str(",\"automations\":[")
+    let autos = list_automations()
+    for i in 0..autos.len() {
+        if i > 0 { out.push_byte(44u8) }
+        let meta = autos[i]
+        out.push_str("{\"id\":")
+        std.json.push_str(mut out, meta.id)
+        out.push_str(",\"title\":")
+        std.json.push_str(mut out, meta.title)
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, meta.description)
+        out.push_str(",\"category\":")
+        std.json.push_str(mut out, meta.category)
+        out.push_str(",\"roles\":[")
+        for r in 0..meta.roles.len() {
+            if r > 0 { out.push_byte(44u8) }
+            std.json.push_str(mut out, meta.roles[r])
+        }
+        out.push_str("],\"confirmation\":")
+        if meta.confirmation.is_empty() {
+            out.push_str("null")
+        } else {
+            std.json.push_str(mut out, meta.confirmation)
+        }
+        out.push_str(",\"input_schema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{")
+        let reqs: Vec<str> = []
+        for f in 0..meta.fields.len() {
+            if f > 0 { out.push_byte(44u8) }
+            let spec = meta.fields[f]
+            if spec.required {
+                reqs.push(spec.name.clone())
+            }
+            std.json.push_str(mut out, spec.name)
+            out.push_byte(58u8)
+            field_schema_to_json(meta.id, spec, doc, mut out)
+        }
+        out.push_str("},\"required\":[")
+        for rq in 0..reqs.len() {
+            if rq > 0 { out.push_byte(44u8) }
+            std.json.push_str(mut out, reqs[rq])
+        }
+        out.push_str("]},\"field_order\":[")
+        for f in 0..meta.fields.len() {
+            if f > 0 { out.push_byte(44u8) }
+            std.json.push_str(mut out, meta.fields[f].name)
+        }
+        out.push_str("],\"setup_hint\":")
+        let hint = if meta.id == "fill-pdfs" && doc.pdf_profiles.len() == 0 {
+            "Create a PDF template profile first with `r10n configure`."
+        } else if meta.id == "email" && doc.smtp_profiles.len() == 0 {
+            "Create an SMTP profile first with `r10n config add-smtp-profile <name>`."
+        } else {
+            meta.setup_hint
+        }
+        std.json.push_str(mut out, hint)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{\"protocol\":2,\"automations\":[]}" }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+/// Formats the automation catalog grouped by category for `r10n list`.
+pub fn format_grouped_catalog() -> str {
+    let autos = list_automations()
+    let order: Vec<str> = []
+    let grouped: Map<str, Vec<AutomationMeta>> = Map.new()
+    for meta in autos {
+        let cat = if meta.category.trim().is_empty() { "Utilities" } else { meta.category.trim() }
+        if !grouped.contains(cat) {
+            order.push(cat.clone())
+            grouped.insert(cat.clone(), [])
+        }
+        let list = grouped.lookup(cat) ?? []
+        list.push(meta.clone())
+        grouped.insert(cat.clone(), list)
+    }
+    let out = ""
+    for idx in 0..order.len() {
+        if idx > 0 {
+            out.push("\n")
+        }
+        let cat = order[idx]
+        out.push("${r10n.events.safe_text(cat)}\n")
+        let list = grouped.lookup(cat) ?? []
+        for meta in list {
+            let id_col = pad_right(r10n.events.safe_text(meta.id), 16)
+            out.push("  $id_col ${r10n.events.safe_text(meta.title)} — ${r10n.events.safe_text(meta.description)}\n")
+        }
+    }
+    out
+}
