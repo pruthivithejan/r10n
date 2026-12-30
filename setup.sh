@@ -121,6 +121,20 @@ cmd_build() {
   "$BLOOD_BIN" build r10n.main -o dist/r10n/r10n
   chmod 755 dist/r10n/r10n
 
+  # Preserve the bundle layout checked by r10n <= 0.18.0 in-place upgrades.
+  mkdir -p dist/r10n/libexec/r10n-python/_internal
+  cat > dist/r10n/libexec/r10n-python/r10n-python <<'EOF'
+#!/bin/sh
+echo "r10n is now a standalone native Blood binary and does not use a Python sidecar." >&2
+exit 1
+EOF
+  chmod 755 dist/r10n/libexec/r10n-python/r10n-python
+  cat > dist/r10n/libexec/r10n-python/_internal/README <<'EOF'
+Compatibility marker for r10n <= 0.18.0 in-place upgrades.
+r10n is now a standalone native Blood binary with no Python runtime.
+EOF
+  chmod 644 dist/r10n/libexec/r10n-python/_internal/README
+
   local bin_abs
   bin_abs="$(pwd)/dist/r10n/r10n"
 
@@ -154,18 +168,81 @@ with tempfile.TemporaryDirectory(prefix="r10n-smoke-") as tmp:
     t = Path(tmp)
 
     ver_out = run(["--version"], tmp).strip()
-    if expected_version not in ver_out:
-        raise RuntimeError(f"Expected version {expected_version!r} in --version output: {ver_out!r}")
+    expected_ver_line = f"r10n, version {expected_version}"
+    if ver_out != expected_ver_line:
+        raise RuntimeError(f"Expected --version output {expected_ver_line!r}, got {ver_out!r}")
 
     listing = json.loads(run(["list", "--json"], tmp))
     if listing.get("protocol") != 2 or listing.get("version") != expected_version:
         raise RuntimeError(f"Unexpected list --json metadata: {listing}")
-    if not listing.get("automations"):
+    automations = listing.get("automations")
+    if not automations:
         raise RuntimeError("list --json returned empty automations list")
+    has_contacts = False
+    for task in automations:
+        if task.get("id") == "contacts":
+            has_contacts = True
+        props = task.get("input_schema", {}).get("properties", {})
+        field_order = task.get("field_order", [])
+        if len(field_order) != len(props) or set(field_order) != set(props.keys()):
+            raise RuntimeError(
+                f"field_order/properties mismatch for {task.get('id')}: {field_order} vs {list(props.keys())}"
+            )
+    if not has_contacts:
+        raise RuntimeError("list --json catalog is missing the contacts automation")
 
     status = json.loads(run(["status", "--json"], tmp))
     if "settings_path" not in status:
         raise RuntimeError(f"status --json missing settings_path: {status}")
+
+    # Legacy updater compatibility probe (matches r10n <= 0.18.0 validateReleaseBundle).
+    probe_numbers = t / "probe-numbers.txt"
+    probe_numbers.write_text("+94771234567\n", encoding="utf-8")
+    probe_vcf = t / "probe-contacts.vcf"
+    probe_payload = json.dumps({
+        "input_file": str(probe_numbers),
+        "output_file": str(probe_vcf),
+        "prefix": "Upgrade",
+    })
+    probe_out = run(
+        ["run", "contacts", "--input-json", probe_payload, "--json", "--yes"],
+        tmp,
+    )
+    probe_events = [json.loads(line) for line in probe_out.splitlines() if line.strip()]
+    hello = started = completed = artifact = False
+    for ev in probe_events:
+        if completed or (not hello and ev.get("type") != "hello"):
+            raise RuntimeError(f"Invalid contacts probe event order: {probe_events}")
+        ev_type = ev.get("type")
+        if ev_type == "hello":
+            if hello or ev.get("protocol") != 2:
+                raise RuntimeError(f"Invalid contacts probe handshake: {ev}")
+            hello = True
+        elif ev_type == "started":
+            if started or ev.get("protocol") != 2 or ev.get("automation") != "contacts":
+                raise RuntimeError(f"Invalid contacts probe started event: {ev}")
+            started = True
+        elif ev_type in ("artifact", "log", "progress"):
+            if not started:
+                raise RuntimeError(f"contacts probe event before started: {ev}")
+            if ev_type == "artifact" and ev.get("path") == str(probe_vcf):
+                artifact = True
+        elif ev_type == "completed":
+            if (
+                not started
+                or ev.get("automation") != "contacts"
+                or ev.get("success") is not True
+                or not isinstance(ev.get("result"), dict)
+            ):
+                raise RuntimeError(f"contacts probe did not succeed: {ev}")
+            completed = True
+        else:
+            raise RuntimeError(f"contacts probe failed with event: {ev}")
+    if not completed or not artifact:
+        raise RuntimeError(f"contacts probe missing completed/artifact: {probe_events}")
+    probe_vcf_text = probe_vcf.read_text(encoding="utf-8")
+    if probe_vcf_text.count("BEGIN:VCARD") != 1 or "+94771234567" not in probe_vcf_text:
+        raise RuntimeError(f"Invalid probe VCF output: {probe_vcf_text!r}")
 
     # Contacts smoke test (valid Sri Lankan phone numbers).
     numbers_file = t / "numbers.txt"
@@ -217,7 +294,47 @@ print("Smoke tests passed (--version, list, status, contacts VCF, images WebP)."
 PY
 
   echo "Packaging dist/${asset}..."
-  tar -C dist -czf "dist/${asset}" r10n/r10n
+  COPYFILE_DISABLE=1 tar -C dist -czf "dist/${asset}" r10n
+
+  echo "Validating dist/${asset} layout..."
+  python3 - "dist/${asset}" <<'PY'
+import posixpath
+import sys
+import tarfile
+
+archive = sys.argv[1]
+seen_exec = {}
+has_internal_file = False
+
+with tarfile.open(archive, "r:gz") as tf:
+    for member in tf.getmembers():
+        raw_name = member.name
+        if not raw_name or raw_name.startswith("/") or "\\" in raw_name or ":" in raw_name or "\x00" in raw_name:
+            raise RuntimeError(f"Unsafe archive path: {raw_name!r}")
+        if ".." in raw_name.split("/"):
+            raise RuntimeError(f"Traversal archive path: {raw_name!r}")
+        norm = posixpath.normpath(raw_name)
+        if norm != "r10n" and not norm.startswith("r10n/"):
+            raise RuntimeError(f"Archive path outside r10n/: {raw_name!r}")
+        if posixpath.basename(norm).startswith("._"):
+            raise RuntimeError(f"Unexpected AppleDouble entry in archive: {raw_name!r}")
+        if not (member.isreg() or member.isdir()):
+            raise RuntimeError(f"Unsupported archive entry (only regular files and dirs allowed): {norm}")
+        if norm in ("r10n/r10n", "r10n/libexec/r10n-python/r10n-python"):
+            if not member.isreg() or (member.mode & 0o111) == 0:
+                raise RuntimeError(f"Required executable is not a regular executable file: {norm} (mode={oct(member.mode)})")
+            seen_exec[norm] = member.mode
+        if member.isreg() and norm.startswith("r10n/libexec/r10n-python/_internal/"):
+            has_internal_file = True
+
+for required in ("r10n/r10n", "r10n/libexec/r10n-python/r10n-python"):
+    if required not in seen_exec:
+        raise RuntimeError(f"Missing required executable in archive: {required}")
+if not has_internal_file:
+    raise RuntimeError("Archive missing regular file under r10n/libexec/r10n-python/_internal/")
+
+print(f"Archive layout valid: {archive}")
+PY
 
   echo "Writing dist/SHA256SUMS..."
   (
