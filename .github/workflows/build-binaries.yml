@@ -134,7 +134,7 @@ jobs:
         include:
           - os: ubuntu-latest
             asset: r10n-linux-x86_64.tar.gz
-          - os: macos-15
+          - os: macos-latest
             asset: r10n-macos-arm64.tar.gz
     steps:
       - uses: actions/checkout@v5
